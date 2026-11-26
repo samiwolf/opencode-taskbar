@@ -11,11 +11,11 @@
 //! color, sampled from a few pixels along its top edge (padding that stays
 //! background even when the taskbar is full of icons). On top of that: a
 //! status dot (green/amber/red/indigo/gray — see `status.rs`) and the usage
-//! label, e.g. `84% · $4.20`.
+//! label, e.g. `5h 84% · wk 20% · mo 10%`.
 //!
 //! Interaction: click refreshes, double-click opens the usage page, and
-//! right-click shows the menu (info lines, open usage, refresh, start
-//! service, quit).
+//! right-click shows the menu (info lines, open usage, refresh, refresh
+//! interval, start with Windows, start service, quit).
 //!
 //! Threading: a background worker polls the service and ships each snapshot
 //! to a message-only window via `WM_APP_SNAPSHOT` (boxed pointer in
@@ -45,15 +45,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetParent, GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer,
     LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos, TrackPopupMenu,
-    TranslateMessage, GWLP_USERDATA, IDC_ARROW, MF_ENABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    MSG, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+    TranslateMessage, GWLP_USERDATA, IDC_ARROW, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
     WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
     SetLayeredWindowAttributes, LWA_ALPHA, GWL_EXSTYLE, GWL_STYLE, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_POPUP, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
 };
 
 use crate::oc;
+use crate::settings::{self, Settings};
 use crate::status;
 
 const TIMER_ID: usize = 1;
@@ -73,6 +74,9 @@ const ID_OPEN: usize = 1;
 const ID_REFRESH: usize = 2;
 const ID_START: usize = 3;
 const ID_QUIT: usize = 4;
+const ID_START_WITH_WINDOWS: usize = 5;
+/// Interval commands are `ID_INTERVAL_BASE + index` into `REFRESH_MINUTES`.
+const ID_INTERVAL_BASE: usize = 100;
 
 // FONT ------------------------------------------------------------------------
 
@@ -90,18 +94,20 @@ const EDGE_INSET: i32 = 1;
 pub enum WorkerCmd {
     Refresh,
     StartService,
+    /// Change the poll interval without refetching immediately.
+    SetInterval(Duration),
 }
 
 fn worker_loop(
     hwnd: usize,
     rx: mpsc::Receiver<WorkerCmd>,
-    interval: Duration,
+    mut interval: Duration,
     auto_start: bool,
     location_dir: String,
 ) {
     let hwnd = hwnd as HWND;
     let mut last_start: Option<Instant> = None;
-    loop {
+    'worker: loop {
         let snapshot = oc::fetch_snapshot(&location_dir, auto_start, &mut last_start);
         let boxed = Box::into_raw(Box::new(snapshot));
         let posted = unsafe { PostMessageW(hwnd, WM_APP_SNAPSHOT, boxed as usize, 0) };
@@ -109,14 +115,18 @@ fn worker_loop(
             drop(unsafe { Box::from_raw(boxed) });
             break; // UI is gone
         }
-        match rx.recv_timeout(interval) {
-            Ok(WorkerCmd::Refresh) => {}
-            Ok(WorkerCmd::StartService) => {
-                oc::spawn_start_service();
-                oc::wait_for_registration(Duration::from_secs(20));
+        loop {
+            match rx.recv_timeout(interval) {
+                Ok(WorkerCmd::Refresh) => break,
+                Ok(WorkerCmd::SetInterval(new_interval)) => interval = new_interval,
+                Ok(WorkerCmd::StartService) => {
+                    oc::spawn_start_service();
+                    oc::wait_for_registration(Duration::from_secs(20));
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break 'worker,
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }
@@ -146,7 +156,7 @@ impl Metrics {
 /// window through `GWLP_USERDATA` (same raw pointer in both).
 struct UiState {
     tx: mpsc::Sender<WorkerCmd>,
-    /// Short label shown in the widget, e.g. `84% · $4.20`.
+    /// Short label shown in the widget, e.g. `5h 84% · wk 20% · mo 10%`.
     label: String,
     spec: status::Spec,
     /// Info lines for the context menu.
@@ -163,6 +173,10 @@ struct UiState {
     bg_brush: HBRUSH,
     bg_color: Option<COLORREF>,
     text_color: COLORREF,
+    /// Poll interval currently selected in the menu (minutes).
+    refresh_minutes: u64,
+    /// Whether the app is registered to start with Windows.
+    start_with_windows: bool,
     /// Last rectangle handed to SetWindowPos, to skip redundant work.
     placed: Option<[i32; 4]>,
 }
@@ -177,25 +191,25 @@ fn spec_for(snapshot: &oc::Snapshot) -> status::Spec {
     }
 }
 
-/// One-line label for the widget: headline percent plus today's cost.
+/// One-line label for the widget: the 5h, weekly and monthly percentages.
 fn widget_label(snapshot: &oc::Snapshot) -> String {
     if snapshot.is_offline() {
         return "OpenCode offline".to_string();
     }
-    let cost = snapshot.today.as_ref().map(|s| oc::fmt_money(s.cost));
-    match snapshot.headline_pct() {
-        Some(pct) => {
-            let mut label = format!("{}%", oc::fmt_pct(pct));
-            if let Some(cost) = &cost {
-                label.push_str(" · ");
-                label.push_str(cost);
-            }
-            label
-        }
-        None => match cost {
-            Some(cost) => format!("{cost} today"),
-            None => "OpenCode".to_string(),
-        },
+    let mut parts = Vec::new();
+    for (kind, meter) in snapshot.meters() {
+        let name = match kind {
+            "rolling" => "5h",
+            "weekly" => "wk",
+            "monthly" => "mo",
+            other => other,
+        };
+        parts.push(format!("{name} {}%", oc::fmt_pct(meter.percent)));
+    }
+    if parts.is_empty() {
+        "No limits".to_string()
+    } else {
+        parts.join(" · ")
     }
 }
 
@@ -208,7 +222,7 @@ fn apply_snapshot(state: &mut UiState, snapshot: &oc::Snapshot) {
 
 // ENTRY POINT -----------------------------------------------------------------
 
-pub fn run(interval: Duration, auto_start: bool, location_dir: String) {
+pub fn run(interval: Duration, auto_start: bool, location_dir: String, settings: Settings) {
     unsafe {
         // Per-monitor DPI awareness keeps coordinates and pixels physical,
         // which the taskbar sampling and layout math rely on.
@@ -231,6 +245,8 @@ pub fn run(interval: Duration, auto_start: bool, location_dir: String) {
         bg_brush: std::ptr::null_mut(),
         bg_color: None,
         text_color: colorref((243.0, 243.0, 243.0)),
+        refresh_minutes: settings.refresh_minutes,
+        start_with_windows: settings.start_with_windows,
         placed: None,
     }));
 
@@ -619,7 +635,7 @@ unsafe fn layout(state: &mut UiState) {
         }
     }
 
-    let rect = [x.max(0), 0, width, height];
+    let rect = [x.max(0), EDGE_INSET, width, inner_height];
     if state.placed != Some(rect) {
         state.placed = Some(rect);
         SetWindowPos(
@@ -700,7 +716,7 @@ unsafe fn paint(state: &UiState, hwnd: HWND) {
 
 // CONTEXT MENU ----------------------------------------------------------------
 
-unsafe fn show_menu(state: &UiState, hwnd: HWND) {
+unsafe fn show_menu(state: &mut UiState, hwnd: HWND) {
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return;
@@ -721,6 +737,38 @@ unsafe fn show_menu(state: &UiState, hwnd: HWND) {
     };
     AppendMenuW(menu, open_flags, ID_OPEN, wide("Open usage page…").as_ptr());
     AppendMenuW(menu, MF_STRING | MF_ENABLED, ID_REFRESH, wide("Refresh now").as_ptr());
+
+    // Refresh interval submenu, with the current value checked.
+    let interval_menu = CreatePopupMenu();
+    if !interval_menu.is_null() {
+        for (index, &minutes) in settings::REFRESH_MINUTES.iter().enumerate() {
+            let flags = if minutes == state.refresh_minutes {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let text = wide(&format!("{minutes} min"));
+            AppendMenuW(interval_menu, flags, ID_INTERVAL_BASE + index, text.as_ptr());
+        }
+        AppendMenuW(
+            menu,
+            MF_POPUP,
+            interval_menu as usize,
+            wide("Refresh interval").as_ptr(),
+        );
+    }
+
+    let startup_flags = if state.start_with_windows {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
+    AppendMenuW(
+        menu,
+        startup_flags,
+        ID_START_WITH_WINDOWS,
+        wide("Start with Windows").as_ptr(),
+    );
     AppendMenuW(
         menu,
         MF_STRING | MF_ENABLED,
@@ -757,9 +805,39 @@ unsafe fn show_menu(state: &UiState, hwnd: HWND) {
         ID_START => {
             let _ = state.tx.send(WorkerCmd::StartService);
         }
+        ID_START_WITH_WINDOWS => {
+            let enable = !state.start_with_windows;
+            if settings::set_start_with_windows(enable) {
+                state.start_with_windows = enable;
+                persist_settings(state);
+            } else {
+                let action = if enable { "enable" } else { "disable" };
+                crate::show_report_box(
+                    &format!("Could not {action} starting with Windows.\n\nThe registry could not be updated."),
+                );
+            }
+        }
         ID_QUIT => PostQuitMessage(0),
+        other if other >= ID_INTERVAL_BASE
+            && other < ID_INTERVAL_BASE + settings::REFRESH_MINUTES.len() =>
+        {
+            let minutes = settings::REFRESH_MINUTES[other - ID_INTERVAL_BASE];
+            state.refresh_minutes = minutes;
+            let _ = state
+                .tx
+                .send(WorkerCmd::SetInterval(Duration::from_secs(minutes * 60)));
+            persist_settings(state);
+        }
         _ => {}
     }
+}
+
+fn persist_settings(state: &UiState) {
+    Settings {
+        refresh_minutes: state.refresh_minutes,
+        start_with_windows: state.start_with_windows,
+    }
+    .save();
 }
 
 fn open_url(url: &str) {
@@ -782,4 +860,50 @@ fn wide(text: &str) -> Vec<u16> {
 /// RGB triple → Win32 COLORREF (0x00BBGGRR).
 fn colorref((r, g, b): (f64, f64, f64)) -> COLORREF {
     (b.round() as u32) << 16 | (g.round() as u32) << 8 | r.round() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meter(percent: f64) -> oc::Meter {
+        oc::Meter { percent, limited: false, resets_at: None }
+    }
+
+    fn snapshot(go: Option<oc::Go>) -> oc::Snapshot {
+        oc::Snapshot {
+            at: chrono::Local::now(),
+            go,
+            budgets: Vec::new(),
+            usage_url: None,
+            today: None,
+            error: None,
+            warning: None,
+        }
+    }
+
+    #[test]
+    fn label_lists_all_three_meters() {
+        let snapshot = snapshot(Some(oc::Go {
+            rolling: Some(meter(16.965)),
+            weekly: Some(meter(9.064)),
+            monthly: Some(meter(4.532)),
+        }));
+        assert_eq!(widget_label(&snapshot), "5h 17% · wk 9% · mo 5%");
+    }
+
+    #[test]
+    fn label_skips_missing_meters() {
+        let snapshot = snapshot(Some(oc::Go {
+            rolling: None,
+            weekly: Some(meter(9.064)),
+            monthly: Some(meter(4.532)),
+        }));
+        assert_eq!(widget_label(&snapshot), "wk 9% · mo 5%");
+    }
+
+    #[test]
+    fn label_without_meters() {
+        assert_eq!(widget_label(&snapshot(None)), "No limits");
+    }
 }

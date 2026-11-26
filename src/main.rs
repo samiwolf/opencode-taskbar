@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod oc;
+mod settings;
 
 #[cfg(windows)]
 mod status;
@@ -22,6 +23,8 @@ use std::time::Duration;
 
 struct Config {
     interval: Duration,
+    /// Whether `--interval` was given (it then overrides the saved setting).
+    interval_set: bool,
     once: bool,
     auto_start: bool,
 }
@@ -30,6 +33,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             interval: Duration::from_secs(60),
+            interval_set: false,
             once: false,
             auto_start: false,
         }
@@ -43,9 +47,11 @@ fn print_help() {
          oc-usage-tray [OPTIONS]\n\n\
          OPTIONS:\n  \
          --once             Fetch once, print to stdout, and exit (no widget)\n  \
-         --interval <SECS>  Poll interval, minimum 5 (default 60)\n  \
+         --interval <SECS>  Poll interval, minimum 5 (default: the saved setting)\n  \
          --auto-start       Start the OpenCode service when it is not running\n  \
          -h, --help         Show this help\n\n\
+         The right-click menu also sets the refresh interval (1–30 min) and\n\
+         whether the widget starts with Windows; both are saved across runs.\n\n\
          ENVIRONMENT:\n  \
          OPENCODE_SERVER    Override the service URL\n  \
          OPENCODE_PASSWORD  Override the service password"
@@ -62,6 +68,7 @@ fn parse_args() -> Config {
             if let Ok(secs) = raw.parse::<u64>() {
                 if secs >= 5 {
                     config.interval = Duration::from_secs(secs);
+                    config.interval_set = true;
                 }
             }
         };
@@ -108,11 +115,17 @@ fn main() {
         run_once(&location_dir, config.auto_start);
         return;
     }
+    let settings = settings::Settings::load();
+    let interval = if config.interval_set {
+        config.interval
+    } else {
+        Duration::from_secs(settings.refresh_minutes * 60)
+    };
     #[cfg(windows)]
-    widget::run(config.interval, config.auto_start, location_dir);
+    widget::run(interval, config.auto_start, location_dir, settings);
     #[cfg(not(windows))]
     {
-        let _ = (config.interval, config.auto_start, &location_dir);
+        let _ = (interval, config.auto_start, &location_dir, settings);
         eprintln!("oc-usage-tray: the taskbar widget is only supported on Windows; try --once");
         std::process::exit(2);
     }
