@@ -1,0 +1,942 @@
+//! OpenCode service discovery, HTTP API access, and the usage snapshot model.
+//!
+//! Discovery mirrors what the `opencode api` CLI does:
+//! - The background service registers itself in
+//!   `~/.local/state/opencode/service.json` with its URL and password.
+//! - The API requires HTTP Basic auth with user `opencode` and that password.
+//! - `OPENCODE_SERVER` / `OPENCODE_PASSWORD` environment variables override the
+//!   registration file (useful for `opencode serve` instances).
+//!
+//! Subscription meters (5h/weekly/monthly) come from the console status API
+//! when the account key is present in `~/.local/share/opencode/auth.json`;
+//! the local service's experimental limits endpoint is the fallback.
+
+use chrono::{DateTime, Local, NaiveTime, TimeZone};
+use serde::Deserialize;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const BASIC_USER: &str = "opencode";
+
+// ---------------------------------------------------------------------------
+// Service registration
+// ---------------------------------------------------------------------------
+
+pub struct Registration {
+    pub url: String,
+    pub password: Option<String>,
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+fn registration_path() -> Option<PathBuf> {
+    home_dir().map(|h| h.join(".local").join("state").join("opencode").join("service.json"))
+}
+
+#[derive(Deserialize)]
+struct RegistrationFile {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+/// Read the running service's registration (URL + auth password), if present.
+pub fn read_registration() -> Option<Registration> {
+    let file: Option<RegistrationFile> = registration_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+
+    let url = std::env::var("OPENCODE_SERVER")
+        .ok()
+        .or_else(|| file.as_ref().map(|f| f.url.clone()))?;
+    if url.is_empty() {
+        return None;
+    }
+
+    let password = std::env::var("OPENCODE_PASSWORD")
+        .ok()
+        .or_else(|| file.as_ref().and_then(|f| f.password.clone()));
+    Some(Registration {
+        url: url.trim_end_matches('/').to_string(),
+        password,
+    })
+}
+
+/// Spawn `opencode service start` detached, without a console window.
+pub fn spawn_start_service() {
+    let mut cmd = if cfg!(windows) {
+        // npm shims are .cmd files, which `Command::new` cannot resolve
+        // directly on Windows; go through cmd.exe instead.
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.arg("/C").arg("opencode").arg("service").arg("start");
+        cmd
+    } else {
+        let mut cmd = std::process::Command::new("opencode");
+        cmd.arg("service").arg("start");
+        cmd
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// Block for up to `timeout` waiting for the service to register itself.
+pub fn wait_for_registration(timeout: Duration) -> Option<Registration> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(reg) = read_registration() {
+            return Some(reg);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// API response models
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // wire models keep fields we don't display yet
+pub struct UsageLimits {
+    #[serde(default)]
+    pub workspace: Workspace,
+    #[serde(default)]
+    pub go: Option<Go>,
+    #[serde(default)]
+    pub budgets: Vec<Budget>,
+}
+
+impl UsageLimits {
+    pub fn usage_url(&self) -> Option<String> {
+        self.workspace.usage_url.clone()
+    }
+}
+
+#[derive(Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // wire models keep fields we don't display yet
+pub struct Workspace {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(rename = "usageURL", default)]
+    pub usage_url: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Default)]
+#[allow(dead_code)] // wire models keep fields we don't display yet
+pub struct Go {
+    #[serde(default)]
+    pub rolling: Option<Meter>,
+    #[serde(default)]
+    pub weekly: Option<Meter>,
+    #[serde(default)]
+    pub monthly: Option<Meter>,
+}
+
+#[derive(Deserialize, Clone, Default)]
+#[allow(dead_code)] // wire models keep fields we don't display yet
+pub struct Meter {
+    #[serde(default)]
+    pub percent: f64,
+    #[serde(default)]
+    pub limited: bool,
+    #[serde(rename = "resetsAt", default)]
+    pub resets_at: Option<f64>,
+}
+
+#[derive(Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // wire models keep fields we don't display yet
+pub struct Budget {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub limit: f64,
+    #[serde(default)]
+    pub spent: f64,
+    #[serde(default)]
+    pub resets_at: Option<f64>,
+    #[serde(default)]
+    pub picked: bool,
+}
+
+#[derive(Deserialize, Clone, Default)]
+#[allow(dead_code)] // wire models keep fields we don't display yet
+pub struct Stats {
+    #[serde(default)]
+    pub sessions: u64,
+    #[serde(default)]
+    pub prompts: u64,
+    #[serde(default)]
+    pub steps: u64,
+    #[serde(default)]
+    pub tokens: Tokens,
+    #[serde(default)]
+    pub cost: f64,
+}
+
+impl Stats {
+    pub fn total_tokens(&self) -> u64 {
+        self.tokens.input + self.tokens.output + self.tokens.reasoning + self.tokens.cache.read
+    }
+}
+
+#[derive(Deserialize, Clone, Default)]
+#[allow(dead_code)] // wire models keep fields we don't display yet
+pub struct Tokens {
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub reasoning: u64,
+    #[serde(default)]
+    pub cache: CacheTokens,
+}
+
+#[derive(Deserialize, Clone, Default)]
+#[allow(dead_code)] // wire models keep fields we don't display yet
+pub struct CacheTokens {
+    #[serde(default)]
+    pub read: u64,
+    #[serde(default)]
+    pub write: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Console status API
+// ---------------------------------------------------------------------------
+
+const CONSOLE_STATUS_URL: &str = "https://opencode.ai/console/api/go/status";
+const CONSOLE_USAGE_URL: &str = "https://opencode.ai/console";
+const AUTH_PROVIDER: &str = "opencode";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConsoleStatus {
+    #[serde(default)]
+    access: Option<ConsoleAccess>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConsoleAccess {
+    #[serde(default)]
+    meters: Option<ConsoleMeters>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ConsoleMeters {
+    #[serde(default)]
+    five_hour: Option<ConsoleMeter>,
+    #[serde(default)]
+    week: Option<ConsoleMeter>,
+    #[serde(default)]
+    month: Option<ConsoleMeter>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConsoleMeter {
+    #[serde(default)]
+    limit_micro_cents: String,
+    #[serde(default)]
+    used_micro_cents: String,
+    #[serde(default)]
+    resets_at: Option<String>,
+}
+
+impl ConsoleMeter {
+    /// `usedMicroCents / limitMicroCents` → percent, plus the ISO-8601 reset
+    /// time as epoch milliseconds (the unit the local API uses).
+    fn to_meter(&self) -> Option<Meter> {
+        let limit: f64 = self.limit_micro_cents.trim().parse().ok()?;
+        if limit <= 0.0 {
+            return None;
+        }
+        let used: f64 = self.used_micro_cents.trim().parse().unwrap_or(0.0);
+        let percent = (used / limit * 100.0).clamp(0.0, 100.0);
+        let resets_at = self
+            .resets_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.timestamp_millis() as f64);
+        Some(Meter {
+            percent,
+            limited: percent >= 100.0,
+            resets_at,
+        })
+    }
+}
+
+impl ConsoleMeters {
+    fn into_go(self) -> Go {
+        Go {
+            rolling: self.five_hour.as_ref().and_then(ConsoleMeter::to_meter),
+            weekly: self.week.as_ref().and_then(ConsoleMeter::to_meter),
+            monthly: self.month.as_ref().and_then(ConsoleMeter::to_meter),
+        }
+    }
+}
+
+impl Go {
+    fn is_empty(&self) -> bool {
+        self.rolling.is_none() && self.weekly.is_none() && self.monthly.is_none()
+    }
+}
+
+struct ConsoleLimits {
+    go: Go,
+    usage_url: Option<String>,
+}
+
+fn auth_path() -> Option<PathBuf> {
+    home_dir().map(|h| h.join(".local").join("share").join("opencode").join("auth.json"))
+}
+
+/// Account key used by the console API. The `opencode-go` inference key is
+/// rejected there; the `opencode` provider entry is the console credential.
+fn console_api_key() -> Option<String> {
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(default)]
+        key: String,
+    }
+
+    let raw = std::fs::read_to_string(auth_path()?).ok()?;
+    let entries: std::collections::HashMap<String, Entry> = serde_json::from_str(&raw).ok()?;
+    let key = entries.get(AUTH_PROVIDER)?.key.trim();
+    if key.is_empty() {
+        None
+    } else {
+        Some(key.to_string())
+    }
+}
+
+/// Fetch the 5h/weekly/monthly meters from the console status API.
+/// `Ok(None)` means no account key is configured (no warning is warranted).
+fn console_limits() -> Result<Option<ConsoleLimits>, String> {
+    let Some(key) = console_api_key() else {
+        return Ok(None);
+    };
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(8)))
+        .build()
+        .into();
+    let mut response = agent
+        .get(CONSOLE_STATUS_URL)
+        .header("Authorization", &format!("Bearer {key}"))
+        .call()
+        .map_err(|e| e.to_string())?;
+    let status: ConsoleStatus = response
+        .body_mut()
+        .read_json()
+        .map_err(|e| format!("invalid console response: {e}"))?;
+    let Some(meters) = status.access.and_then(|a| a.meters) else {
+        return Ok(None);
+    };
+    let go = meters.into_go();
+    if go.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ConsoleLimits {
+        go,
+        usage_url: Some(CONSOLE_USAGE_URL.to_string()),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// HTTP client
+// ---------------------------------------------------------------------------
+
+struct Client {
+    agent: ureq::Agent,
+    url: String,
+    auth: Option<String>,
+    location: String,
+}
+
+impl Client {
+    fn new(reg: &Registration, location_dir: &str) -> Self {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(8)))
+            .build()
+            .into();
+        let auth = reg.password.as_ref().map(|p| {
+            use base64::Engine as _;
+            let raw = format!("{BASIC_USER}:{p}");
+            format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(raw))
+        });
+        Client {
+            agent,
+            url: reg.url.clone(),
+            auth,
+            location: percent_encode(location_dir),
+        }
+    }
+
+    fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+        let full = format!("{}{path}", self.url);
+        let mut request = self.agent.get(full.as_str());
+        if let Some(auth) = &self.auth {
+            request = request.header("Authorization", auth);
+        }
+        let mut response = request.call().map_err(|e| e.to_string())?;
+        response
+            .body_mut()
+            .read_json::<T>()
+            .map_err(|e| format!("invalid response: {e}"))
+    }
+
+    fn limits(&self) -> Result<Option<UsageLimits>, String> {
+        #[derive(Deserialize)]
+        struct Wrap {
+            #[serde(default)]
+            data: Option<UsageLimits>,
+        }
+        let path = format!(
+            "/api/experimental/usage/limits?location%5Bdirectory%5D={}",
+            self.location
+        );
+        Ok(self.get_json::<Wrap>(&path)?.data)
+    }
+
+    fn stats_since(&self, from_ms: i64) -> Result<Stats, String> {
+        #[derive(Deserialize)]
+        struct Wrap {
+            #[serde(default)]
+            data: Option<Stats>,
+        }
+        let path = format!("/api/experimental/session/stats?from={from_ms}");
+        Ok(self
+            .get_json::<Wrap>(&path)?
+            .data
+            .ok_or_else(|| "empty stats response".to_string())?)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct Snapshot {
+    pub at: DateTime<Local>,
+    /// Subscription meters (5h/weekly/monthly). `None` when no usage limits
+    /// were reported for this account.
+    pub go: Option<Go>,
+    pub budgets: Vec<Budget>,
+    pub usage_url: Option<String>,
+    /// Usage since local midnight.
+    pub today: Option<Stats>,
+    /// Fatal: could not reach the service at all.
+    pub error: Option<String>,
+    /// One of the two endpoints failed; the rest of the data is usable.
+    pub warning: Option<String>,
+}
+
+impl Snapshot {
+    fn offline(message: impl Into<String>) -> Self {
+        Snapshot {
+            at: Local::now(),
+            go: None,
+            budgets: Vec::new(),
+            usage_url: None,
+            today: None,
+            error: Some(truncate_chars(&message.into(), 90)),
+            warning: None,
+        }
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.error.is_some()
+    }
+
+    pub fn meters(&self) -> Vec<(&'static str, &Meter)> {
+        let Some(go) = &self.go else {
+            return Vec::new();
+        };
+        let mut meters = Vec::new();
+        if let Some(m) = &go.rolling {
+            meters.push(("rolling", m));
+        }
+        if let Some(m) = &go.weekly {
+            meters.push(("weekly", m));
+        }
+        if let Some(m) = &go.monthly {
+            meters.push(("monthly", m));
+        }
+        meters
+    }
+
+    /// The percent the dot should show: 5h first, then the max of whatever
+    /// meters exist.
+    pub fn headline_pct(&self) -> Option<f64> {
+        let go = self.go.as_ref()?;
+        go.rolling
+            .as_ref()
+            .map(|m| m.percent)
+            .or_else(|| self.meters().iter().map(|(_, m)| m.percent).reduce(f64::max))
+    }
+
+    pub fn limited(&self) -> bool {
+        self.meters().iter().any(|(_, m)| m.limited)
+    }
+
+    pub fn budget_totals(&self) -> Option<(f64, f64)> {
+        if self.budgets.is_empty() {
+            return None;
+        }
+        let spent: f64 = self.budgets.iter().map(|b| b.spent).sum();
+        let limit: f64 = self.budgets.iter().map(|b| b.limit).sum();
+        Some((spent, limit))
+    }
+
+    /// Three info lines for the tray menu.
+    pub fn menu_texts(&self) -> (String, String, String) {
+        if let Some(error) = &self.error {
+            return (error.clone(), "Start the service from this menu".into(), "—".into());
+        }
+
+        let meters = self.meters();
+        let rolling = meters.iter().find(|(k, _)| *k == "rolling").map(|(_, m)| m);
+        let weekly = meters.iter().find(|(k, _)| *k == "weekly").map(|(_, m)| m.percent);
+        let monthly = meters.iter().find(|(k, _)| *k == "monthly").map(|(_, m)| m.percent);
+
+        let mut line1 = match rolling {
+            Some(meter) => format!("5h {}%{}", fmt_pct(meter.percent), reset_suffix(meter)),
+            None => match meters.first() {
+                Some((_, meter)) => {
+                    format!("Usage {}%{}", fmt_pct(meter.percent), reset_suffix(meter))
+                }
+                None => "No usage limits reported".to_string(),
+            },
+        };
+        if self.limited() {
+            line1 = format!("LIMITED · {line1}");
+        }
+
+        let mut line2 = "—".to_string();
+        if let (Some(w), Some(mo)) = (weekly, monthly) {
+            line2 = format!("Weekly {}% · Monthly {}%", fmt_pct(w), fmt_pct(mo));
+        } else if let Some((spent, limit)) = self.budget_totals() {
+            line2 = format!("Budgets: {} of {}", fmt_money(spent), fmt_money(limit));
+        }
+
+        let line3 = match &self.today {
+            Some(stats) => format!(
+                "Today: {} · {} tokens · {} sessions",
+                fmt_money(stats.cost),
+                fmt_tokens(stats.total_tokens()),
+                stats.sessions
+            ),
+            None => match &self.warning {
+                Some(warning) => truncate_chars(warning, 60),
+                None => "—".into(),
+            },
+        };
+        (line1, line2, line3)
+    }
+
+    /// Multi-line report used by `--once`.
+    pub fn report(&self) -> String {
+        let mut out = format!("OpenCode usage — {}\n", self.at.format("%Y-%m-%d %H:%M"));
+        if let Some(error) = &self.error {
+            out.push_str(&format!("  error: {error}\n"));
+            return out;
+        }
+        for (kind, meter) in self.meters() {
+            let label = if kind == "rolling" { "5h" } else { kind };
+            out.push_str(&format!(
+                "  {label}: {}%{}{}\n",
+                fmt_pct(meter.percent),
+                reset_suffix(meter),
+                if meter.limited { " LIMITED" } else { "" }
+            ));
+        }
+        if self.meters().is_empty() {
+            out.push_str("  no usage limits reported\n");
+        }
+        if let Some((spent, limit)) = self.budget_totals() {
+            out.push_str(&format!("  budgets: {} of {}\n", fmt_money(spent), fmt_money(limit)));
+            for budget in self.budgets.iter().take(5) {
+                out.push_str(&format!(
+                    "    {} — {} of {}\n",
+                    budget.id,
+                    fmt_money(budget.spent),
+                    fmt_money(budget.limit)
+                ));
+            }
+        }
+        if let Some(stats) = &self.today {
+            out.push_str(&format!(
+                "  today: {} · {} tokens · {} sessions · {} steps\n",
+                fmt_money(stats.cost),
+                fmt_tokens(stats.total_tokens()),
+                stats.sessions,
+                stats.steps
+            ));
+        }
+        if let Some(warning) = &self.warning {
+            out.push_str(&format!("  warning: {warning}\n"));
+        }
+        if let Some(url) = &self.usage_url {
+            out.push_str(&format!("  usage page: {url}\n"));
+        }
+        out
+    }
+}
+
+/// Fetch one usage snapshot. `last_start` rate-limits `--auto-start` attempts
+/// to at most one service start every 5 minutes.
+pub fn fetch_snapshot(
+    location_dir: &str,
+    auto_start: bool,
+    last_start: &mut Option<Instant>,
+) -> Snapshot {
+    // Console meters are authoritative (5h/weekly/monthly); the local service
+    // still provides today's cost, budgets, and a fallback for the meters.
+    let console = console_limits();
+    let registration = match read_registration() {
+        Some(reg) => Some(reg),
+        None => {
+            let fresh = last_start.map_or(true, |t| t.elapsed() >= Duration::from_secs(300));
+            if auto_start && fresh {
+                *last_start = Some(Instant::now());
+                spawn_start_service();
+                wait_for_registration(Duration::from_secs(20))
+            } else {
+                None
+            }
+        }
+    };
+
+    let mut go = None;
+    let mut budgets = Vec::new();
+    let mut usage_url = None;
+    let mut today = None;
+    let mut warning: Option<String> = None;
+
+    match console {
+        Ok(Some(console)) => {
+            go = Some(console.go);
+            usage_url = console.usage_url;
+        }
+        Ok(None) => {}
+        Err(error) => warning = Some(truncate_chars(&format!("console: {error}"), 60)),
+    }
+
+    if let Some(registration) = registration {
+        let client = Client::new(&registration, location_dir);
+        let limits = client.limits();
+        let stats = client.stats_since(midnight_ms());
+
+        if let Ok(Some(usage)) = &limits {
+            if go.is_none() {
+                go = usage.go.clone();
+            }
+            if usage_url.is_none() {
+                usage_url = usage.usage_url();
+            }
+            budgets = usage.budgets.clone();
+        }
+        match stats {
+            Ok(stats) => today = Some(stats),
+            Err(error) if warning.is_none() => warning = Some(truncate_chars(&error, 60)),
+            Err(_) => {}
+        }
+        if let Err(error) = &limits {
+            if warning.is_none() {
+                warning = Some(truncate_chars(error, 60));
+            }
+        }
+    } else if warning.is_none() {
+        warning = Some("OpenCode service offline".to_string());
+    }
+
+    if go.is_none() && today.is_none() {
+        let message = warning.unwrap_or_else(|| "no usage data reported".to_string());
+        return Snapshot::offline(format!("API error: {message}"));
+    }
+
+    Snapshot {
+        at: Local::now(),
+        go,
+        budgets,
+        usage_url,
+        today,
+        error: None,
+        warning,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------------
+
+pub fn fmt_pct(value: f64) -> String {
+    format!("{}", value.clamp(0.0, 100.0).round() as i64)
+}
+
+pub fn fmt_money(value: f64) -> String {
+    if value.abs() >= 1000.0 {
+        format!("${:.1}k", value / 1000.0)
+    } else {
+        format!("${value:.2}")
+    }
+}
+
+pub fn fmt_tokens(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.1}B", n as f64 / 1e9)
+    } else if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 10_000 {
+        format!("{:.0}K", n as f64 / 1e3)
+    } else {
+        format!("{n}")
+    }
+}
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0)
+}
+
+fn reset_suffix(meter: &Meter) -> String {
+    match meter.resets_at {
+        Some(ms) => format!(" · resets in {}", fmt_reset_ms(ms)),
+        None => String::new(),
+    }
+}
+
+pub fn fmt_reset_ms(resets_at: f64) -> String {
+    let secs = ((resets_at - now_ms()) / 1000.0).round() as i64;
+    if secs <= 0 {
+        return "now".into();
+    }
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let minutes = (secs % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+pub fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn midnight_ms() -> i64 {
+    let now = Local::now();
+    let midnight = now.date_naive().and_time(NaiveTime::MIN);
+    Local
+        .from_local_datetime(&midnight)
+        .single()
+        .unwrap_or(now)
+        .timestamp_millis()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_formatting() {
+        assert_eq!(fmt_tokens(0), "0");
+        assert_eq!(fmt_tokens(9_999), "9999");
+        assert_eq!(fmt_tokens(10_000), "10K");
+        assert_eq!(fmt_tokens(1_540_000), "1.5M");
+        assert_eq!(fmt_tokens(2_300_000_000), "2.3B");
+    }
+
+    #[test]
+    fn money_formatting() {
+        assert_eq!(fmt_money(0.0), "$0.00");
+        assert_eq!(fmt_money(0.198), "$0.20");
+        assert_eq!(fmt_money(1234.5), "$1.2k");
+    }
+
+    #[test]
+    fn percent_encoding_windows_path() {
+        assert_eq!(
+            percent_encode("D:\\Projects\\oc-jb"),
+            "D%3A%5CProjects%5Coc-jb"
+        );
+    }
+
+    #[test]
+    fn truncation_is_char_safe() {
+        assert_eq!(truncate_chars("abcdef", 3), "ab…");
+        assert_eq!(truncate_chars("ab", 5), "ab");
+    }
+
+    #[test]
+    fn offline_snapshot_lines() {
+        let snapshot = Snapshot::offline("OpenCode service unreachable");
+        assert!(snapshot.is_offline());
+        let (line1, _, _) = snapshot.menu_texts();
+        assert_eq!(line1, "OpenCode service unreachable");
+    }
+
+    #[test]
+    fn meters_snapshot_lines() {
+        let snapshot = Snapshot {
+            at: Local::now(),
+            go: Some(Go {
+                rolling: Some(Meter {
+                    percent: 42.0,
+                    limited: false,
+                    resets_at: Some(now_ms() + 7_200_000.0),
+                }),
+                weekly: Some(Meter {
+                    percent: 12.0,
+                    limited: false,
+                    resets_at: Some(now_ms() + 86_400_000.0),
+                }),
+                monthly: Some(Meter {
+                    percent: 5.0,
+                    limited: false,
+                    resets_at: Some(now_ms() + 900_000_000.0),
+                }),
+            }),
+            budgets: vec![Budget {
+                id: "b1".into(),
+                limit: 10.0,
+                spent: 3.2,
+                resets_at: None,
+                picked: true,
+            }],
+            usage_url: Some("https://example.com/usage".into()),
+            today: Some(Stats {
+                sessions: 3,
+                prompts: 7,
+                steps: 33,
+                tokens: Tokens {
+                    input: 100_000,
+                    output: 6_000,
+                    reasoning: 45_000,
+                    cache: CacheTokens {
+                        read: 600_000,
+                        write: 0,
+                    },
+                },
+                cost: 0.0,
+            }),
+            error: None,
+            warning: None,
+        };
+        assert!(!snapshot.is_offline());
+        assert_eq!(snapshot.headline_pct(), Some(42.0));
+        assert!(!snapshot.limited());
+        let (line1, line2, line3) = snapshot.menu_texts();
+        assert!(line1.starts_with("5h 42%"), "{line1}");
+        assert!(line2.starts_with("Weekly 12%"), "{line2}");
+        assert!(line3.starts_with("Today: $0.00 · 751K tokens"), "{line3}");
+    }
+
+    #[test]
+    fn console_status_parses_microcent_meters() {
+        let json = r#"{
+            "subscriberUserId": "acc_test",
+            "access": {
+                "meters": {
+                    "fiveHour": {
+                        "startsAt": "2026-11-26T04:34:13.000Z",
+                        "resetsAt": "2026-11-26T09:34:13.000Z",
+                        "limitMicroCents": "1200000000",
+                        "usedMicroCents": "203580808"
+                    },
+                    "week": {
+                        "resetsAt": "2026-11-30T00:00:00.000Z",
+                        "limitMicroCents": "3000000000",
+                        "usedMicroCents": "271926659"
+                    },
+                    "month": {
+                        "resetsAt": "2026-12-21T09:44:40.000Z",
+                        "limitMicroCents": "6000000000",
+                        "usedMicroCents": "271926659"
+                    }
+                }
+            }
+        }"#;
+        let status: ConsoleStatus = serde_json::from_str(json).unwrap();
+        let go = status.access.and_then(|a| a.meters).unwrap().into_go();
+        assert!(!go.is_empty());
+
+        let five_hour = go.rolling.unwrap();
+        assert!((five_hour.percent - 16.965).abs() < 0.01, "{}", five_hour.percent);
+        assert!(!five_hour.limited);
+        assert!(five_hour.resets_at.unwrap() > now_ms(), "reset should be in the future");
+
+        let week = go.weekly.unwrap();
+        assert!((week.percent - 9.064).abs() < 0.01, "{}", week.percent);
+
+        let month = go.monthly.unwrap();
+        assert!((month.percent - 4.532).abs() < 0.01, "{}", month.percent);
+    }
+
+    #[test]
+    fn console_meter_without_limit_is_skipped() {
+        let json = r#"{"fiveHour": {"limitMicroCents": "0", "usedMicroCents": "5"}}"#;
+        let meters: ConsoleMeters = serde_json::from_str(json).unwrap();
+        assert!(meters.into_go().is_empty());
+    }
+
+    #[test]
+    fn console_meter_at_limit_is_limited() {
+        let json = r#"{"fiveHour": {"limitMicroCents": "100", "usedMicroCents": "150"}}"#;
+        let meters: ConsoleMeters = serde_json::from_str(json).unwrap();
+        let go = meters.into_go();
+        let five_hour = go.rolling.unwrap();
+        assert_eq!(five_hour.percent, 100.0);
+        assert!(five_hour.limited);
+    }
+}

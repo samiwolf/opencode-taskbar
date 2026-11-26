@@ -1,3 +1,0 @@
-line1: original
-line2: original
-line3: original
