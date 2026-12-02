@@ -19,7 +19,8 @@ in the Windows taskbar** (next to the tray area, TrafficMonitor style).
   reads `OpenCode offline`; the menu can start it, or pass `--auto-start`.
 
 A single click on the widget refreshes immediately, a double-click opens the
-usage page, and the right-click menu summarizes the same data — it adds
+usage page, and the right-click menu shows when the subscription renews and
+summarizes the same data — it adds
 *Open usage page…* (when OpenCode provides one), *Refresh now*, a *Refresh
 interval* submenu (1, 5, 10, 15, 20, or 30 minutes), a *Start with Windows*
 toggle, *Start OpenCode service*, and *Quit*. The interval and startup

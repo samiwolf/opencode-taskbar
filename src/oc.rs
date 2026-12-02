@@ -502,6 +502,12 @@ impl Snapshot {
         self.meters().iter().any(|(_, m)| m.limited)
     }
 
+    /// When the subscription cycle renews: the monthly meter's reset time.
+    /// `None` when no monthly meter was reported.
+    pub fn renew_at(&self) -> Option<f64> {
+        self.go.as_ref()?.monthly.as_ref()?.resets_at
+    }
+
     pub fn budget_totals(&self) -> Option<(f64, f64)> {
         if self.budgets.is_empty() {
             return None;
@@ -511,11 +517,22 @@ impl Snapshot {
         Some((spent, limit))
     }
 
-    /// Three info lines for the tray menu.
-    pub fn menu_texts(&self) -> (String, String, String) {
+    /// Info lines for the tray menu: the subscription renewal date, then
+    /// the usage summary.
+    pub fn menu_texts(&self) -> (String, String, String, String) {
         if let Some(error) = &self.error {
-            return (error.clone(), "Start the service from this menu".into(), "—".into());
+            return (
+                error.clone(),
+                "Start the service from this menu".into(),
+                "—".into(),
+                "—".into(),
+            );
         }
+
+        let renew_line = match self.renew_at() {
+            Some(ms) => format!("Renews {}", fmt_renew_date(ms)),
+            None => "—".to_string(),
+        };
 
         let meters = self.meters();
         let rolling = meters.iter().find(|(k, _)| *k == "rolling").map(|(_, m)| m);
@@ -554,7 +571,7 @@ impl Snapshot {
                 None => "—".into(),
             },
         };
-        (line1, line2, line3)
+        (renew_line, line1, line2, line3)
     }
 
     /// Multi-line report used by `--once`.
@@ -575,6 +592,9 @@ impl Snapshot {
         }
         if self.meters().is_empty() {
             out.push_str("  no usage limits reported\n");
+        }
+        if let Some(ms) = self.renew_at() {
+            out.push_str(&format!("  renews: {}\n", fmt_renew_date(ms)));
         }
         if let Some((spent, limit)) = self.budget_totals() {
             out.push_str(&format!("  budgets: {} of {}\n", fmt_money(spent), fmt_money(limit)));
@@ -717,6 +737,15 @@ pub fn fmt_tokens(n: u64) -> String {
     }
 }
 
+/// Local date like `Dec 21, 2026` for an epoch-milliseconds instant.
+pub fn fmt_renew_date(ms: f64) -> String {
+    Local
+        .timestamp_millis_opt(ms as i64)
+        .single()
+        .map(|date| date.format("%b %-d, %Y").to_string())
+        .unwrap_or_else(|| "unknown".into())
+}
+
 fn now_ms() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -822,7 +851,7 @@ mod tests {
     fn offline_snapshot_lines() {
         let snapshot = Snapshot::offline("OpenCode service unreachable");
         assert!(snapshot.is_offline());
-        let (line1, _, _) = snapshot.menu_texts();
+        let (line1, _, _, _) = snapshot.menu_texts();
         assert_eq!(line1, "OpenCode service unreachable");
     }
 
@@ -876,10 +905,74 @@ mod tests {
         assert!(!snapshot.is_offline());
         assert_eq!(snapshot.headline_pct(), Some(42.0));
         assert!(!snapshot.limited());
-        let (line1, line2, line3) = snapshot.menu_texts();
+        assert_eq!(
+            snapshot.renew_at(),
+            snapshot.go.as_ref().unwrap().monthly.as_ref().unwrap().resets_at
+        );
+        let (renew_line, line1, line2, line3) = snapshot.menu_texts();
+        assert!(renew_line.starts_with("Renews "), "{renew_line}");
         assert!(line1.starts_with("5h 42%"), "{line1}");
         assert!(line2.starts_with("Weekly 12%"), "{line2}");
         assert!(line3.starts_with("Today: $0.00 · 751K tokens"), "{line3}");
+    }
+
+    #[test]
+    fn renew_line_uses_monthly_reset() {
+        let snapshot = Snapshot {
+            at: Local::now(),
+            go: Some(Go {
+                rolling: Some(Meter { percent: 1.0, limited: false, resets_at: None }),
+                weekly: None,
+                monthly: Some(Meter {
+                    percent: 2.0,
+                    limited: false,
+                    resets_at: Some(now_ms() + 900_000_000.0),
+                }),
+            }),
+            budgets: Vec::new(),
+            usage_url: None,
+            today: Some(Stats::default()),
+            error: None,
+            warning: None,
+        };
+        let text = fmt_renew_date(snapshot.renew_at().unwrap());
+        // Shape check ("Mmm D, YYYY") rather than a fixed date: the reset
+        // time is relative to now, so the exact date varies by day and
+        // timezone.
+        let cleaned = text.replace(',', "");
+        let parts: Vec<&str> = cleaned.split(' ').collect();
+        assert_eq!(parts.len(), 3, "{text}");
+        assert!(parts[0].chars().all(|c| c.is_ascii_alphabetic()), "{text}");
+        assert!(parts[1].chars().all(|c| c.is_ascii_digit()), "{text}");
+        assert_eq!(parts[2].len(), 4, "{text}");
+        let (renew_line, _, _, _) = snapshot.menu_texts();
+        assert_eq!(renew_line, format!("Renews {text}"));
+    }
+
+    #[test]
+    fn renew_line_hidden_without_monthly_meter() {
+        // Only a 5h meter: its reset is not the subscription renewal, so the
+        // renewal line stays blank.
+        let snapshot = Snapshot {
+            at: Local::now(),
+            go: Some(Go {
+                rolling: Some(Meter {
+                    percent: 1.0,
+                    limited: false,
+                    resets_at: Some(now_ms() + 3_600_000.0),
+                }),
+                weekly: None,
+                monthly: None,
+            }),
+            budgets: Vec::new(),
+            usage_url: None,
+            today: Some(Stats::default()),
+            error: None,
+            warning: None,
+        };
+        assert_eq!(snapshot.renew_at(), None);
+        let (renew_line, _, _, _) = snapshot.menu_texts();
+        assert_eq!(renew_line, "—");
     }
 
     /// RFC-3339 timestamp `seconds` from now, so the fixture never goes stale.

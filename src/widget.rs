@@ -159,8 +159,8 @@ struct UiState {
     /// Short label shown in the widget, e.g. `5h 84% · wk 20% · mo 10%`.
     label: String,
     spec: status::Spec,
-    /// Info lines for the context menu.
-    info: (String, String, String),
+    /// Info lines for the context menu: renewal date, then usage.
+    info: (String, String, String, String),
     usage_url: Option<String>,
 
     msg_wnd: HWND,
@@ -234,7 +234,7 @@ pub fn run(interval: Duration, auto_start: bool, location_dir: String, settings:
         tx,
         label: "OpenCode…".to_string(),
         spec: status::Spec { kind: status::Kind::Offline, pct: 0.0, limited: false },
-        info: ("Connecting…".to_string(), "—".to_string(), "—".to_string()),
+        info: ("Connecting…".to_string(), "—".to_string(), "—".to_string(), "—".to_string()),
         usage_url: None,
         msg_wnd: std::ptr::null_mut(),
         widget: std::ptr::null_mut(),
@@ -788,8 +788,8 @@ unsafe fn show_menu(state: &mut UiState, hwnd: HWND) {
     if menu.is_null() {
         return;
     }
-    let (line1, line2, line3) = &state.info;
-    for line in [line1, line2, line3] {
+    let (renew_line, line1, line2, line3) = &state.info;
+    for line in [renew_line, line1, line2, line3] {
         if line.is_empty() || line == "—" {
             continue;
         }
