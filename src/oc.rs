@@ -882,6 +882,12 @@ mod tests {
         assert!(line3.starts_with("Today: $0.00 · 751K tokens"), "{line3}");
     }
 
+    /// RFC-3339 timestamp `seconds` from now, so the fixture never goes stale.
+    fn iso_in(seconds: i64) -> String {
+        use chrono::{Duration, Utc};
+        (Utc::now() + Duration::seconds(seconds)).to_rfc3339()
+    }
+
     #[test]
     fn console_status_parses_microcent_meters() {
         let json = r#"{
@@ -889,25 +895,29 @@ mod tests {
             "access": {
                 "meters": {
                     "fiveHour": {
-                        "startsAt": "2026-11-26T04:34:13.000Z",
-                        "resetsAt": "2026-11-26T09:34:13.000Z",
+                        "startsAt": "{FIVE_HOUR_START}",
+                        "resetsAt": "{FIVE_HOUR_RESET}",
                         "limitMicroCents": "1200000000",
                         "usedMicroCents": "203580808"
                     },
                     "week": {
-                        "resetsAt": "2026-11-30T00:00:00.000Z",
+                        "resetsAt": "{WEEK_RESET}",
                         "limitMicroCents": "3000000000",
                         "usedMicroCents": "271926659"
                     },
                     "month": {
-                        "resetsAt": "2026-12-21T09:44:40.000Z",
+                        "resetsAt": "{MONTH_RESET}",
                         "limitMicroCents": "6000000000",
                         "usedMicroCents": "271926659"
                     }
                 }
             }
-        }"#;
-        let status: ConsoleStatus = serde_json::from_str(json).unwrap();
+        }"#
+        .replace("{FIVE_HOUR_START}", &iso_in(-5 * 3600))
+        .replace("{FIVE_HOUR_RESET}", &iso_in(5 * 3600))
+        .replace("{WEEK_RESET}", &iso_in(5 * 86_400))
+        .replace("{MONTH_RESET}", &iso_in(20 * 86_400));
+        let status: ConsoleStatus = serde_json::from_str(&json).unwrap();
         let go = status.access.and_then(|a| a.meters).unwrap().into_go();
         assert!(!go.is_empty());
 

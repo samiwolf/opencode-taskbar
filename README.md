@@ -13,7 +13,8 @@ in the Windows taskbar** (next to the tray area, TrafficMonitor style).
   or when a limit is active.
 - If your account reports no limits (e.g. a custom gateway provider), the
   dot is indigo and the label/menu fall back to **today's usage** (cost,
-  tokens, sessions) from the OpenCode session stats API.
+  tokens, sessions) from the OpenCode session stats API — see
+  [*No limits?*](#no-limits) below for the common cause and fix.
 - When the OpenCode service isn't running, the dot turns gray and the label
   reads `OpenCode offline`; the menu can start it, or pass `--auto-start`.
 
@@ -58,13 +59,46 @@ Environment overrides (for non-default servers such as `opencode serve`):
   registration at `~/.local/state/opencode/service.json`)
 - `OPENCODE_PASSWORD` — service password
 
+## No limits?
+
+The widget shows an indigo dot and the label `No limits` when it is connected
+but the account reports no usage meters. The 5h / weekly / monthly meters
+come from the OpenCode console status API, and that endpoint only accepts the
+`opencode` provider key from `~/.local/share/opencode/auth.json`. If you have
+only ever logged in with the `opencode-go` gateway key, the console API
+rejects it and no other source reports meters either — so the widget falls
+back to today's usage (cost, tokens, sessions) in the right-click menu
+instead of the percentages.
+
+To fix, log in with the console provider as well:
+
+```powershell
+opencode auth login
+```
+
+Pick the `opencode` provider and sign in with your OpenCode account. The
+meters appear on the next refresh — single-click the widget, or wait for the
+poll interval.
+
+To check which providers are configured:
+
+```powershell
+(Get-Content "$env:USERPROFILE\.local\share\opencode\auth.json" -Raw |
+    ConvertFrom-Json).PSObject.Properties.Name
+```
+
+This should list `opencode` (console) and/or `opencode-go` (gateway). Only
+the first one provides the subscription meters.
+
 ## How it works
 
 1. Reads the account key from `~/.local/share/opencode/auth.json` (`opencode`
    provider) and calls the console status API —
    `GET https://opencode.ai/console/api/go/status` — for the 5h, weekly, and
    monthly meters (microcents → percent, ISO-8601 reset times). The
-   `opencode-go` inference key is not accepted by that endpoint.
+   `opencode-go` inference key is not accepted by that endpoint; run
+   `opencode auth login` (see [*No limits?*](#no-limits)) if the widget
+   reports *No limits*.
 2. Reads the OpenCode background service registration at
    `~/.local/state/opencode/service.json` (URL + password), refreshing it every
    poll so service restarts with new ports are picked up.

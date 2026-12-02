@@ -42,7 +42,7 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DispatchMessageW,
     DestroyMenu, DestroyWindow, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos,
-    GetMessageW, GetParent, GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer,
+    GetMessageW, GetParent, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, KillTimer,
     LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos, TrackPopupMenu,
     TranslateMessage, GWLP_USERDATA, IDC_ARROW, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP,
@@ -619,7 +619,7 @@ unsafe fn layout(state: &mut UiState) {
     let width = m.pad * 2 + m.dot_r * 2 + m.gap + text_width;
 
     // Place just left of the tray notification area (clock + chevron).
-    let mut x = taskbar_rc.right - width;
+    let mut right_limit = taskbar_rc.right;
     let tray = FindWindowExW(
         state.taskbar,
         std::ptr::null_mut(),
@@ -631,11 +631,24 @@ unsafe fn layout(state: &mut UiState) {
         if GetWindowRect(tray, &mut tray_rc) != 0 {
             let mut top_left = POINT { x: tray_rc.left, y: tray_rc.top };
             ScreenToClient(state.taskbar, &mut top_left);
-            x = top_left.x - width - m.pad;
+            right_limit = top_left.x;
+        }
+    }
+    right_limit -= m.pad;
+
+    // Other widget apps dock into the same strip left of the tray; walk left
+    // past them instead of painting on top of them.
+    let occupied = child_rects(state.taskbar, state.widget);
+    let band = (EDGE_INSET, EDGE_INSET + inner_height);
+    for _ in 0..8 {
+        match blocking_left(&occupied, right_limit - width, right_limit, band, taskbar_rc.right) {
+            Some(other_left) => right_limit = other_left - m.pad,
+            None => break,
         }
     }
 
-    let rect = [x.max(0), EDGE_INSET, width, inner_height];
+    let x = (right_limit - width).max(0);
+    let rect = [x, EDGE_INSET, width, inner_height];
     if state.placed != Some(rect) {
         state.placed = Some(rect);
         SetWindowPos(
@@ -661,6 +674,60 @@ unsafe fn invalidate(state: &UiState) {
     if IsWindow(state.widget) != 0 {
         InvalidateRect(state.widget, std::ptr::null(), 0);
     }
+}
+
+/// Client-space rects `(left, top, right, bottom)` of the taskbar's visible
+/// child windows, excluding `skip` (our own widget).
+unsafe fn child_rects(taskbar: HWND, skip: HWND) -> Vec<(i32, i32, i32, i32)> {
+    let mut rects = Vec::new();
+    let mut sibling = std::ptr::null_mut();
+    loop {
+        sibling = FindWindowExW(taskbar, sibling, std::ptr::null(), std::ptr::null());
+        if sibling.is_null() {
+            break;
+        }
+        if sibling == skip || IsWindowVisible(sibling) == 0 {
+            continue;
+        }
+        let mut rc: RECT = std::mem::zeroed();
+        if GetWindowRect(sibling, &mut rc) == 0 {
+            continue;
+        }
+        let mut top_left = POINT { x: rc.left, y: rc.top };
+        let mut bottom_right = POINT { x: rc.right, y: rc.bottom };
+        ScreenToClient(taskbar, &mut top_left);
+        ScreenToClient(taskbar, &mut bottom_right);
+        rects.push((top_left.x, top_left.y, bottom_right.x, bottom_right.y));
+    }
+    rects
+}
+
+/// Left edge of the leftmost window from `occupied` that blocks the strip
+/// `[left_limit, right_limit]` × `band` of the taskbar, or `None` when the
+/// strip is clear. System containers (the XAML host, the Win10 rebar) span
+/// most of the taskbar width, so windows at least half as wide as the
+/// taskbar are ignored — real widget windows are narrow.
+fn blocking_left(
+    occupied: &[(i32, i32, i32, i32)],
+    left_limit: i32,
+    right_limit: i32,
+    band: (i32, i32),
+    taskbar_width: i32,
+) -> Option<i32> {
+    let mut best: Option<i32> = None;
+    for &(left, top, right, bottom) in occupied {
+        if right - left >= taskbar_width / 2 {
+            continue;
+        }
+        if bottom <= band.0 || top >= band.1 {
+            continue; // no vertical overlap
+        }
+        if left >= right_limit || right <= left_limit {
+            continue; // no horizontal overlap with our strip
+        }
+        best = Some(best.map_or(left, |edge| edge.min(left)));
+    }
+    best
 }
 
 // PAINT -----------------------------------------------------------------------
@@ -905,5 +972,67 @@ mod tests {
     #[test]
     fn label_without_meters() {
         assert_eq!(widget_label(&snapshot(None)), "No limits");
+    }
+
+    const BAND: (i32, i32) = (4, 40);
+
+    #[test]
+    fn clear_strip_blocks_nothing() {
+        let occupied = [(1600, 4, 1700, 40), (1200, 4, 1300, 40)];
+        assert_eq!(
+            blocking_left(&occupied, 1400, 1600, BAND, 1800),
+            None
+        );
+    }
+
+    #[test]
+    fn docked_widget_blocks_the_strip() {
+        // TrafficMonitor-style neighbor docked right of our strip.
+        let occupied = [(1450, 4, 1590, 40)];
+        assert_eq!(
+            blocking_left(&occupied, 1400, 1600, BAND, 1800),
+            Some(1450)
+        );
+    }
+
+    #[test]
+    fn leftmost_blocker_wins() {
+        let occupied = [(1300, 4, 1400, 40), (1450, 4, 1590, 40)];
+        assert_eq!(
+            blocking_left(&occupied, 1200, 1600, BAND, 1800),
+            Some(1300)
+        );
+    }
+
+    #[test]
+    fn system_containers_are_ignored() {
+        // Full-width XAML host and a Win10-sized rebar: too wide to be
+        // docked widgets, must not push us away.
+        let occupied = [(0, 0, 1800, 40), (0, 0, 1000, 40)];
+        assert_eq!(
+            blocking_left(&occupied, 1400, 1600, BAND, 1800),
+            None
+        );
+    }
+
+    #[test]
+    fn vertically_disjoint_windows_are_ignored() {
+        // Above/below the widget's band (e.g. a hidden helper window).
+        let occupied = [(1500, 60, 1600, 100), (1500, -50, 1600, -10)];
+        assert_eq!(
+            blocking_left(&occupied, 1400, 1600, BAND, 1800),
+            None
+        );
+    }
+
+    #[test]
+    fn touching_strips_do_not_conflict() {
+        // A window ending exactly at our left edge is the normal,
+        // no-overlap arrangement — not a blocker.
+        let occupied = [(1300, 4, 1400, 40)];
+        assert_eq!(
+            blocking_left(&occupied, 1400, 1600, BAND, 1800),
+            None
+        );
     }
 }
