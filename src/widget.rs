@@ -549,23 +549,38 @@ unsafe extern "system" fn msg_wndproc(
         WM_APP_SNAPSHOT => {
             let snapshot: Box<oc::Snapshot> = Box::from_raw(wparam as *mut oc::Snapshot);
             if let Some(cell) = app_cell_from(hwnd) {
-                match cell.try_borrow_mut() {
+                let applied = match cell.try_borrow_mut() {
                     Ok(mut state) => {
                         apply_snapshot(&mut state, &snapshot);
                         tick(&mut state);
                         // Repaint even when the label's pixel width is unchanged.
                         invalidate_all(&state);
+                        true
                     }
-                    Err(_) => crate::log_error("snapshot arrived while UI state was borrowed"),
+                    Err(_) => {
+                        crate::log_error("snapshot arrived while UI state was borrowed");
+                        false
+                    }
+                };
+                if applied {
+                    // UpdateWindow must run after the RefCell borrow is released:
+                    // the synchronous WM_PAINT handler borrows the state again.
+                    flush_widget_paints(cell);
                 }
             }
             0
         }
         WM_TIMER if wparam == TIMER_ID => {
             if let Some(cell) = app_cell_from(hwnd) {
-                match cell.try_borrow_mut() {
+                let changed = match cell.try_borrow_mut() {
                     Ok(mut state) => tick(&mut state),
-                    Err(_) => crate::log_error("timer fired while UI state was borrowed"),
+                    Err(_) => {
+                        crate::log_error("timer fired while UI state was borrowed");
+                        false
+                    }
+                };
+                if changed {
+                    repaint_all(cell);
                 }
             }
             0
@@ -689,7 +704,8 @@ unsafe fn taskbar_usable(taskbar: HWND) -> bool {
 /// Reconnect widgets to their (possibly recreated) taskbars, refresh the
 /// background color, lay them out, and drop widgets for vanished taskbars.
 /// Cheap enough to run every second.
-unsafe fn tick(state: &mut AppState) {
+unsafe fn tick(state: &mut AppState) -> bool {
+    let mut changed = false;
     if state.taskbar_metric == TaskbarMetric::Cycle
         && state.last_snapshot.is_some()
         && state.cycle_last.elapsed() >= CYCLE_PERIOD
@@ -697,6 +713,7 @@ unsafe fn tick(state: &mut AppState) {
         state.cycle_index = (state.cycle_index + 1) % TaskbarMetric::CYCLE.len();
         state.cycle_last = Instant::now();
         update_taskbar_labels(state);
+        changed = true;
     }
 
     let taskbars = taskbar_windows();
@@ -726,6 +743,7 @@ unsafe fn tick(state: &mut AppState) {
                 Some(mut widget) => {
                     widget.taskbar = taskbar;
                     state.widgets.push(widget);
+                    changed = true;
                 }
                 None => continue,
             }
@@ -744,7 +762,9 @@ unsafe fn tick(state: &mut AppState) {
         }
         widget.taskbar = taskbar;
         resample_background(widget);
-        layout(widget, &full_label);
+        if layout(widget, &full_label) {
+            changed = true;
+        }
         // The taskbar's XAML content re-asserts its z-order and would clip us
         // out of existence; reclaim the top slot every tick.
         SetWindowPos(
@@ -757,6 +777,7 @@ unsafe fn tick(state: &mut AppState) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
+    changed
 }
 
 unsafe fn create_widget(app_ptr: usize, dot_color: COLORREF, tooltip_text: &str) -> Option<Widget> {
@@ -994,28 +1015,28 @@ unsafe fn ensure_font(widget: &mut Widget, thickness: i32) {
     widget.font_height = thickness;
 }
 
-unsafe fn layout(widget: &mut Widget, label: &str) {
+unsafe fn layout(widget: &mut Widget, label: &str) -> bool {
     if IsWindow(widget.hwnd) == 0 || IsWindow(widget.taskbar) == 0 {
-        return;
+        return false;
     }
     let mut taskbar_rc: RECT = std::mem::zeroed();
     if GetClientRect(widget.taskbar, &mut taskbar_rc) == 0 {
-        return;
+        return false;
     }
     let width = taskbar_rc.right - taskbar_rc.left;
     let height = taskbar_rc.bottom - taskbar_rc.top;
     if width <= 0 || height <= 0 {
-        return;
+        return false;
     }
     widget.vertical = height > width;
     if widget.vertical {
-        layout_vertical(widget, &taskbar_rc);
+        layout_vertical(widget, &taskbar_rc)
     } else {
-        layout_horizontal(widget, &taskbar_rc, label);
+        layout_horizontal(widget, &taskbar_rc, label)
     }
 }
 
-unsafe fn layout_horizontal(widget: &mut Widget, taskbar_rc: &RECT, label: &str) {
+unsafe fn layout_horizontal(widget: &mut Widget, taskbar_rc: &RECT, label: &str) -> bool {
     let height = taskbar_rc.bottom - taskbar_rc.top;
     // Inset vertically so the taskbar's edge stays visible and the widget
     // reads as embedded rather than overlapping the desktop.
@@ -1080,12 +1101,12 @@ unsafe fn layout_horizontal(widget: &mut Widget, taskbar_rc: &RECT, label: &str)
 
     let x = (right_limit - width).max(0);
     let rect = [x, EDGE_INSET, width, inner_height];
-    place_widget(widget, rect);
+    place_widget(widget, rect)
 }
 
 /// Vertical taskbars are only ~48 px wide: dock the compact label just above
 /// the tray area and let the tooltip carry the full details.
-unsafe fn layout_vertical(widget: &mut Widget, taskbar_rc: &RECT) {
+unsafe fn layout_vertical(widget: &mut Widget, taskbar_rc: &RECT) -> bool {
     let inner_width = (taskbar_rc.right - taskbar_rc.left - EDGE_INSET * 2).max(1);
     ensure_font(widget, inner_width);
     widget.metrics = Metrics::for_height(inner_width);
@@ -1132,12 +1153,12 @@ unsafe fn layout_vertical(widget: &mut Widget, taskbar_rc: &RECT) {
 
     let y = (bottom_limit - height).max(0);
     let rect = [EDGE_INSET, y, inner_width, height];
-    place_widget(widget, rect);
+    place_widget(widget, rect)
 }
 
-unsafe fn place_widget(widget: &mut Widget, rect: [i32; 4]) {
+unsafe fn place_widget(widget: &mut Widget, rect: [i32; 4]) -> bool {
     if widget.placed == Some(rect) {
-        return;
+        return false;
     }
     widget.placed = Some(rect);
     SetWindowPos(
@@ -1153,15 +1174,38 @@ unsafe fn place_widget(widget: &mut Widget, rect: [i32; 4]) {
         SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
     // A child shown/resized this way is not always handed a WM_PAINT;
-    // force one synchronously.
+    // invalidate now and let the caller flush after releasing the state borrow
+    // (WM_PAINT re-borrows AppState).
     invalidate_hwnd(widget.hwnd);
-    windows_sys::Win32::Graphics::Gdi::UpdateWindow(widget.hwnd);
+    true
 }
 
 unsafe fn invalidate_all(state: &AppState) {
     for widget in &state.widgets {
         invalidate_hwnd(widget.hwnd);
     }
+}
+
+/// Force pending paints to run; callers must not hold an `AppState` borrow
+/// because `WM_PAINT` borrows it again.
+unsafe fn flush_widget_paints(cell: &RefCell<AppState>) {
+    let hwnds: Vec<HWND> = match cell.try_borrow() {
+        Ok(state) => state.widgets.iter().map(|widget| widget.hwnd).collect(),
+        Err(_) => return,
+    };
+    for hwnd in hwnds {
+        if IsWindow(hwnd) != 0 {
+            windows_sys::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+        }
+    }
+}
+
+/// Invalidate every widget's label, then paint after the state borrow drops.
+unsafe fn repaint_all(cell: &RefCell<AppState>) {
+    if let Ok(state) = cell.try_borrow() {
+        invalidate_all(&state);
+    }
+    flush_widget_paints(cell);
 }
 
 unsafe fn invalidate_hwnd(hwnd: HWND) {
@@ -1547,6 +1591,10 @@ unsafe fn show_menu(hwnd: HWND) {
                 persist_settings(state);
                 tick(state);
             }
+            // Repaint after the mutable borrow is released; otherwise the
+            // nested WM_PAINT cannot borrow AppState and the widget stays
+            // blank/dark until the next snapshot.
+            repaint_all(cell);
         }
         _ => {}
     }
