@@ -1,27 +1,28 @@
-//! Taskbar widget — a small window embedded into the Windows taskbar
-//! (TrafficMonitor style) that shows OpenCode usage at a glance.
+//! Taskbar widget — small windows embedded into every Windows taskbar
+//! (TrafficMonitor style) that show OpenCode usage at a glance.
 //!
-//! Embedding: the widget window is reparented into the taskbar window
-//! (`Shell_TrayWnd`) and placed just left of the tray notification area
-//! (`TrayNotifyWnd`), filling the taskbar's height. Explorer recreates the
-//! taskbar on restarts and display changes; a 1 s timer re-finds the taskbar
-//! and rebuilds/re-attaches the widget whenever it disappears.
+//! Embedding: each widget window is reparented into its taskbar
+//! (`Shell_TrayWnd` for the primary taskbar, `Shell_SecondaryTrayWnd` for the
+//! others) and placed just left of the tray notification area
+//! (`TrayNotifyWnd`) on horizontal taskbars, or just above it on vertical
+//! ones. Explorer recreates taskbars on restarts and display changes; a 1 s
+//! timer re-finds them and rebuilds/re-attaches widgets whenever needed.
 //!
 //! Painting: plain GDI. The background is filled with the taskbar's own
-//! color, sampled from a few pixels along its top edge (padding that stays
-//! background even when the taskbar is full of icons). On top of that: a
-//! status dot (green/amber/red/indigo/gray — see `status.rs`) and the usage
-//! label, e.g. `5h 84% · wk 20% · mo 10%`.
+//! color, sampled from its padding, then a status dot (green/amber/red/
+//! indigo/gray — see `status.rs`) and the usage label are drawn. Vertical
+//! taskbars have no room for the full label, so they show a compact
+//! percentage and the tooltip carries the full details.
 //!
-//! Interaction: click refreshes, double-click opens the usage page, and
-//! right-click shows the menu (info lines, open usage, refresh, refresh
-//! interval, start with Windows, start service, quit).
+//! Interaction: click refreshes, double-click opens the usage page, right-click
+//! (or the context-menu key) shows the menu, and hovering shows a tooltip.
 //!
 //! Threading: a background worker polls the service and ships each snapshot
-//! to a message-only window via `WM_APP_SNAPSHOT` (boxed pointer in
-//! `wParam`); the message-only window survives taskbar restarts, while the
-//! widget window itself is view-only and recreated as needed.
+//! to a message-only window via `WM_APP_SNAPSHOT` (boxed pointer in `wParam`).
+//! UI state lives behind a `RefCell` so a snapshot arriving while a popup menu
+//! is open cannot alias an outstanding `&mut UiState`.
 
+use std::cell::RefCell;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -29,41 +30,53 @@ use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, REC
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint,
     FillRect, GetDC, GetPixel, GetStockObject, GetTextExtentPoint32W, InvalidateRect, ReleaseDC,
-    ScreenToClient, LOGFONTW, NULL_PEN, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor,
-    HBRUSH, HFONT,
+    ScreenToClient, SelectObject, SetBkMode, SetTextColor, HBRUSH, HFONT,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, TRANSPARENT,
+    DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, LOGFONTW, NULL_PEN, PAINTSTRUCT,
+    TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::{
+    TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW,
+    TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+};
 use windows_sys::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    DestroyMenu, DestroyWindow, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos,
-    GetMessageW, GetParent, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, KillTimer,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos, TrackPopupMenu,
-    TranslateMessage, GWLP_USERDATA, IDC_ARROW, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
-    WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-    SetLayeredWindowAttributes, LWA_ALPHA, GWL_EXSTYLE, GWL_STYLE, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_POPUP, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
+    GetParent, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    TrackPopupMenu, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, IDC_ARROW,
+    LWA_ALPHA, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_ERASEBKGND,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::history::History;
 use crate::oc;
-use crate::settings::{self, Settings};
+use crate::settings::{self, Settings, TaskbarMetric};
 use crate::status;
 
 const TIMER_ID: usize = 1;
 const WM_APP_SNAPSHOT: u32 = WM_APP + 1;
+/// While an OpenCode session is active, poll at least this often so token/s
+/// and step progress stay fresh even when the menu interval is slower.
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// How often the `Cycle` taskbar mode rotates to the next view.
+const CYCLE_PERIOD: Duration = Duration::from_secs(5);
 
 const MSG_CLASS: &str = "oc_usage_msg";
 const WIDGET_CLASS: &str = "oc_usage_widget";
 const TASKBAR_CLASS: &str = "Shell_TrayWnd";
+const SECONDARY_TASKBAR_CLASS: &str = "Shell_SecondaryTrayWnd";
 const TRAY_NOTIFY_CLASS: &str = "TrayNotifyWnd";
+const TOOLTIP_CLASS: &str = "tooltips_class32";
 
 /// Message-only windows are created with this pseudo-parent.
 const HWND_MESSAGE: HWND = -3isize as HWND;
@@ -75,10 +88,13 @@ const ID_REFRESH: usize = 2;
 const ID_START: usize = 3;
 const ID_QUIT: usize = 4;
 const ID_START_WITH_WINDOWS: usize = 5;
-/// Interval commands are `ID_INTERVAL_BASE + index` into `REFRESH_MINUTES`.
+const ID_STATS: usize = 6;
+/// Interval commands are `ID_INTERVAL_BASE + index` into `REFRESH_SECONDS`.
 const ID_INTERVAL_BASE: usize = 100;
+/// Taskbar metric commands are `ID_METRIC_BASE + index` into `TaskbarMetric::ALL`.
+const ID_METRIC_BASE: usize = 200;
 
-// FONT ------------------------------------------------------------------------
+// FONT -----------------------------------------------------------------------
 
 const DEFAULT_CHARSET: u8 = 1;
 const CLEARTYPE_QUALITY: u8 = 5;
@@ -89,7 +105,7 @@ const FONT_FACE: &str = "Segoe UI";
 /// onto the desktop above.
 const EDGE_INSET: i32 = 1;
 
-// WORKER ----------------------------------------------------------------------
+// WORKER ---------------------------------------------------------------------
 
 pub enum WorkerCmd {
     Refresh,
@@ -107,19 +123,54 @@ fn worker_loop(
 ) {
     let hwnd = hwnd as HWND;
     let mut last_start: Option<Instant> = None;
+    let mut history = History::load();
+    let mut last_history_save: Option<Instant> = None;
     'worker: loop {
         let snapshot = oc::fetch_snapshot(&location_dir, auto_start, &mut last_start);
+        let active = snapshot.active;
+        history.record_snapshot(&snapshot);
+        if last_history_save.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+            history.save();
+            last_history_save = Some(Instant::now());
+        }
+
         let boxed = Box::into_raw(Box::new(snapshot));
         let posted = unsafe { PostMessageW(hwnd, WM_APP_SNAPSHOT, boxed as usize, 0) };
         if posted == 0 {
             drop(unsafe { Box::from_raw(boxed) });
             break; // UI is gone
         }
+        let poll_after = if active {
+            interval.min(ACTIVE_POLL_INTERVAL)
+        } else {
+            interval
+        };
+        let mut deadline = Instant::now() + poll_after;
         loop {
-            match rx.recv_timeout(interval) {
-                Ok(WorkerCmd::Refresh) => break,
-                Ok(WorkerCmd::SetInterval(new_interval)) => interval = new_interval,
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match rx.recv_timeout(deadline - now) {
+                Ok(WorkerCmd::Refresh) => {
+                    let start = drain_pending(&rx, &mut interval);
+                    if start {
+                        oc::spawn_start_service();
+                        oc::wait_for_registration(Duration::from_secs(20));
+                    }
+                    break;
+                }
+                Ok(WorkerCmd::SetInterval(new_interval)) => {
+                    interval = new_interval;
+                    let new_poll = if active {
+                        interval.min(ACTIVE_POLL_INTERVAL)
+                    } else {
+                        interval
+                    };
+                    deadline = now + new_poll;
+                }
                 Ok(WorkerCmd::StartService) => {
+                    drain_pending(&rx, &mut interval);
                     oc::spawn_start_service();
                     oc::wait_for_registration(Duration::from_secs(20));
                     break;
@@ -129,11 +180,27 @@ fn worker_loop(
             }
         }
     }
+    history.save();
+}
+
+/// Drain already-queued commands so repeated clicks coalesce into one fetch.
+/// Returns whether a StartService request was among them.
+fn drain_pending(rx: &mpsc::Receiver<WorkerCmd>, interval: &mut Duration) -> bool {
+    let mut start = false;
+    while let Ok(command) = rx.try_recv() {
+        match command {
+            WorkerCmd::Refresh => {}
+            WorkerCmd::SetInterval(new_interval) => *interval = new_interval,
+            WorkerCmd::StartService => start = true,
+        }
+    }
+    start
 }
 
 // STATE -----------------------------------------------------------------------
 
-/// Pixel metrics derived from the taskbar height, shared by layout & paint.
+/// Pixel metrics derived from the taskbar's cross-axis thickness, shared by
+/// layout and paint.
 #[derive(Clone, Copy)]
 struct Metrics {
     pad: i32,
@@ -150,52 +217,88 @@ impl Metrics {
             dot_r,
         }
     }
+
+    fn font_px(height: i32) -> i32 {
+        ((height as f64) * 0.30).round().max(8.0) as i32
+    }
 }
 
-/// All UI-thread state, shared by the message-only window and the widget
-/// window through `GWLP_USERDATA` (same raw pointer in both).
-struct UiState {
-    tx: mpsc::Sender<WorkerCmd>,
-    /// Short label shown in the widget, e.g. `5h 84% · wk 20% · mo 10%`.
-    label: String,
-    spec: status::Spec,
-    /// Info lines for the context menu: renewal date, then usage.
-    info: (String, String, String, String),
-    usage_url: Option<String>,
-
-    msg_wnd: HWND,
-    widget: HWND,
+struct Widget {
+    hwnd: HWND,
+    tooltip: HWND,
     taskbar: HWND,
     font: HFONT,
-    /// Taskbar client height the font was sized for.
+    /// Taskbar thickness the font was sized for.
     font_height: i32,
     metrics: Metrics,
     bg_brush: HBRUSH,
     bg_color: Option<COLORREF>,
     text_color: COLORREF,
-    /// Poll interval currently selected in the menu (minutes).
-    refresh_minutes: u64,
-    /// Whether the app is registered to start with Windows.
-    start_with_windows: bool,
+    dot_brush: HBRUSH,
+    dot_color: Option<COLORREF>,
     /// Last rectangle handed to SetWindowPos, to skip redundant work.
     placed: Option<[i32; 4]>,
+    vertical: bool,
+    tooltip_text: Vec<u16>,
+}
+
+/// All UI-thread state, shared by the message-only window and every widget
+/// window through `GWLP_USERDATA` (same raw pointer in all of them).
+struct AppState {
+    tx: mpsc::Sender<WorkerCmd>,
+    /// Short label shown in horizontal taskbars, e.g. `5h 84% · wk 20% · mo 10%`.
+    label: String,
+    /// Compact label for vertical taskbars (e.g. `84`).
+    short_label: String,
+    spec: status::Spec,
+    /// Info lines for the context menu/tooltip: renewal date, then usage.
+    info: (String, String, String, String),
+    tooltip: String,
+    usage_url: Option<String>,
+
+    msg_wnd: HWND,
+    /// Pointer to the owning `RefCell<AppState>` (kept for creating widgets).
+    self_ptr: usize,
+    widgets: Vec<Widget>,
+    /// Directory used for the local API's location parameter.
+    location_dir: String,
+    /// Poll interval currently selected in the menu (seconds).
+    refresh_seconds: u64,
+    /// What the taskbar label displays.
+    taskbar_metric: TaskbarMetric,
+    /// Latest snapshot, kept so metric changes and cycling can relabel
+    /// without waiting for the next poll.
+    last_snapshot: Option<oc::Snapshot>,
+    cycle_index: usize,
+    cycle_last: Instant,
+    /// Whether the app is registered to start with Windows.
+    start_with_windows: bool,
 }
 
 fn spec_for(snapshot: &oc::Snapshot) -> status::Spec {
     if snapshot.is_offline() {
-        status::Spec { kind: status::Kind::Offline, pct: 0.0, limited: false }
+        status::Spec {
+            kind: status::Kind::Offline,
+            pct: 0.0,
+            limited: false,
+        }
     } else if let Some(pct) = snapshot.headline_pct() {
-        status::Spec { kind: status::Kind::Meter, pct, limited: snapshot.limited() }
+        status::Spec {
+            kind: status::Kind::Meter,
+            pct,
+            limited: snapshot.limited(),
+        }
     } else {
-        status::Spec { kind: status::Kind::NoLimits, pct: 0.0, limited: false }
+        status::Spec {
+            kind: status::Kind::NoLimits,
+            pct: 0.0,
+            limited: false,
+        }
     }
 }
 
-/// One-line label for the widget: the 5h, weekly and monthly percentages.
-fn widget_label(snapshot: &oc::Snapshot) -> String {
-    if snapshot.is_offline() {
-        return "OpenCode offline".to_string();
-    }
+/// The subscription percentages part of the label.
+fn limits_label(snapshot: &oc::Snapshot) -> String {
     let mut parts = Vec::new();
     for (kind, meter) in snapshot.meters() {
         let name = match kind {
@@ -213,11 +316,100 @@ fn widget_label(snapshot: &oc::Snapshot) -> String {
     }
 }
 
-fn apply_snapshot(state: &mut UiState, snapshot: &oc::Snapshot) {
+/// One-line label for the widget according to the selected taskbar metric.
+fn widget_label(snapshot: &oc::Snapshot, metric: TaskbarMetric) -> String {
+    if snapshot.is_offline() {
+        return "OpenCode offline".to_string();
+    }
+    match metric {
+        TaskbarMetric::LimitsAndSpeed => {
+            let mut parts = vec![limits_label(snapshot)];
+            if let Some(speed) = snapshot.speed {
+                parts.push(oc::fmt_speed(speed));
+            }
+            parts.join(" · ")
+        }
+        TaskbarMetric::Limits => limits_label(snapshot),
+        TaskbarMetric::Speed => match snapshot.speed {
+            Some(speed) => oc::fmt_speed(speed),
+            None => "— tok/s".to_string(),
+        },
+        TaskbarMetric::Tokens => match &snapshot.today {
+            Some(stats) => format!("Today {} tokens", oc::fmt_tokens(stats.total_tokens())),
+            None => "Today — tokens".to_string(),
+        },
+        TaskbarMetric::Cost => match &snapshot.today {
+            Some(stats) => format!("Today {}", oc::fmt_money(stats.cost)),
+            None => "Today —".to_string(),
+        },
+        TaskbarMetric::Cycle => limits_label(snapshot),
+    }
+}
+
+/// Compact label for vertical taskbars, where only a few pixels of text fit.
+fn short_label(snapshot: &oc::Snapshot, metric: TaskbarMetric) -> String {
+    if snapshot.is_offline() {
+        return "off".to_string();
+    }
+    match metric {
+        TaskbarMetric::LimitsAndSpeed | TaskbarMetric::Limits | TaskbarMetric::Cycle => {
+            match snapshot.headline_pct() {
+                Some(pct) => oc::fmt_pct(pct),
+                None => "–".to_string(),
+            }
+        }
+        TaskbarMetric::Speed => match snapshot.speed {
+            Some(speed) => format!("{speed:.0}"),
+            None => "–".to_string(),
+        },
+        TaskbarMetric::Tokens => match &snapshot.today {
+            Some(stats) => oc::fmt_tokens(stats.total_tokens()),
+            None => "–".to_string(),
+        },
+        TaskbarMetric::Cost => match &snapshot.today {
+            Some(stats) => oc::fmt_money(stats.cost),
+            None => "–".to_string(),
+        },
+    }
+}
+
+fn tooltip_text(info: &(String, String, String, String)) -> String {
+    let mut lines: Vec<&str> = [&info.0, &info.1, &info.2, &info.3]
+        .into_iter()
+        .map(String::as_str)
+        .filter(|line| !line.is_empty() && *line != "—")
+        .collect();
+    lines.push("Click: refresh · Double-click: usage page · Right-click: menu");
+    lines.join("\n")
+}
+
+/// Recompute the displayed label from the latest snapshot and the selected
+/// metric (resolving `Cycle` to its current step).
+fn update_taskbar_labels(state: &mut AppState) {
+    let Some(snapshot) = state.last_snapshot.as_ref() else {
+        return;
+    };
+    let metric = match state.taskbar_metric {
+        TaskbarMetric::Cycle => {
+            TaskbarMetric::CYCLE[state.cycle_index % TaskbarMetric::CYCLE.len()]
+        }
+        other => other,
+    };
+    let label = widget_label(snapshot, metric);
+    let short = short_label(snapshot, metric);
+    state.label = label;
+    state.short_label = short;
+}
+
+unsafe fn apply_snapshot(state: &mut AppState, snapshot: &oc::Snapshot) {
     state.usage_url = snapshot.usage_url.clone();
     state.spec = spec_for(snapshot);
-    state.label = widget_label(snapshot);
+    state.last_snapshot = Some(snapshot.clone());
     state.info = snapshot.menu_texts();
+    state.tooltip = tooltip_text(&state.info);
+    update_taskbar_labels(state);
+    update_dot_brushes(state);
+    update_tooltips(state);
 }
 
 // ENTRY POINT -----------------------------------------------------------------
@@ -230,27 +422,38 @@ pub fn run(interval: Duration, auto_start: bool, location_dir: String, settings:
     }
 
     let (tx, rx) = mpsc::channel::<WorkerCmd>();
-    let state = Box::into_raw(Box::new(UiState {
+    let cell = Box::into_raw(Box::new(RefCell::new(AppState {
         tx,
         label: "OpenCode…".to_string(),
-        spec: status::Spec { kind: status::Kind::Offline, pct: 0.0, limited: false },
-        info: ("Connecting…".to_string(), "—".to_string(), "—".to_string(), "—".to_string()),
+        short_label: "…".to_string(),
+        spec: status::Spec {
+            kind: status::Kind::Offline,
+            pct: 0.0,
+            limited: false,
+        },
+        info: (
+            "Connecting…".to_string(),
+            "—".to_string(),
+            "—".to_string(),
+            "—".to_string(),
+        ),
+        tooltip: "Connecting…".to_string(),
         usage_url: None,
         msg_wnd: std::ptr::null_mut(),
-        widget: std::ptr::null_mut(),
-        taskbar: std::ptr::null_mut(),
-        font: std::ptr::null_mut(),
-        font_height: 0,
-        metrics: Metrics::for_height(40),
-        bg_brush: std::ptr::null_mut(),
-        bg_color: None,
-        text_color: colorref((243.0, 243.0, 243.0)),
-        refresh_minutes: settings.refresh_minutes,
+        self_ptr: 0,
+        widgets: Vec::new(),
+        location_dir: location_dir.clone(),
+        refresh_seconds: settings.refresh_seconds,
+        taskbar_metric: settings.taskbar_metric,
+        last_snapshot: None,
+        cycle_index: 0,
+        cycle_last: Instant::now(),
         start_with_windows: settings.start_with_windows,
-        placed: None,
-    }));
+    })));
 
     unsafe {
+        let app_ptr = cell as usize;
+        cell.as_ref().unwrap().borrow_mut().self_ptr = app_ptr;
         register_classes();
 
         let msg_class_name = wide(MSG_CLASS);
@@ -269,36 +472,42 @@ pub fn run(interval: Duration, auto_start: bool, location_dir: String, settings:
             std::ptr::null(),
         );
         if msg_wnd.is_null() {
-            eprintln!("failed to create the message window");
+            crate::log_error("failed to create the message window");
             std::process::exit(1);
         }
-        set_state_ptr(msg_wnd, state as isize);
-        (*state).msg_wnd = msg_wnd;
+        set_state_ptr(msg_wnd, cell as isize);
+        cell.as_ref().unwrap().borrow_mut().msg_wnd = msg_wnd;
 
         let worker_hwnd = msg_wnd as usize;
-        std::thread::spawn(move || worker_loop(worker_hwnd, rx, interval, auto_start, location_dir));
+        std::thread::spawn(move || {
+            worker_loop(worker_hwnd, rx, interval, auto_start, location_dir)
+        });
 
         SetTimer(msg_wnd, TIMER_ID, 1000, None);
-        tick(&mut *state); // show the widget immediately
+        tick(&mut cell.as_ref().unwrap().borrow_mut()); // show widgets immediately
 
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        loop {
+            let result = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+            if result > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            } else {
+                if result < 0 {
+                    crate::log_error("GetMessageW failed");
+                }
+                break;
+            }
         }
 
         KillTimer(msg_wnd, TIMER_ID);
-        if IsWindow((*state).widget) != 0 {
-            DestroyWindow((*state).widget);
+        crate::report_window::shutdown();
+        {
+            let mut state = cell.as_ref().unwrap().borrow_mut();
+            cleanup_all_widgets(&mut state);
         }
         DestroyWindow(msg_wnd);
-        if !(*state).font.is_null() {
-            DeleteObject((*state).font);
-        }
-        if !(*state).bg_brush.is_null() {
-            DeleteObject((*state).bg_brush);
-        }
-        drop(Box::from_raw(state));
+        drop(Box::from_raw(cell));
     }
 }
 
@@ -310,15 +519,22 @@ unsafe fn register_classes() {
     msg_class.lpfnWndProc = Some(msg_wndproc);
     msg_class.hInstance = hinstance;
     msg_class.lpszClassName = msg_name.as_ptr();
-    RegisterClassW(&msg_class);
+    if RegisterClassW(&msg_class) == 0 {
+        crate::log_error("failed to register the message window class");
+    }
 
     let widget_name = wide(WIDGET_CLASS);
     let mut widget_class: WNDCLASSW = std::mem::zeroed();
+    widget_class.style = CS_DBLCLKS;
     widget_class.lpfnWndProc = Some(widget_wndproc);
     widget_class.hInstance = hinstance;
     widget_class.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
     widget_class.lpszClassName = widget_name.as_ptr();
-    RegisterClassW(&widget_class);
+    if RegisterClassW(&widget_class) == 0 {
+        crate::log_error("failed to register the widget window class");
+    }
+
+    crate::report_window::register_class();
 }
 
 // WINDOW PROCEDURES -----------------------------------------------------------
@@ -329,23 +545,35 @@ unsafe extern "system" fn msg_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let state = state_from(hwnd);
     match msg {
         WM_APP_SNAPSHOT => {
-            let snapshot: Box<oc::Snapshot> =
-                Box::from_raw(wparam as usize as *mut oc::Snapshot);
-            if let Some(state) = state {
-                apply_snapshot(state, &snapshot);
-                tick(state);
-                // Repaint even when the label's pixel width is unchanged.
-                invalidate(state);
+            let snapshot: Box<oc::Snapshot> = Box::from_raw(wparam as *mut oc::Snapshot);
+            if let Some(cell) = app_cell_from(hwnd) {
+                match cell.try_borrow_mut() {
+                    Ok(mut state) => {
+                        apply_snapshot(&mut state, &snapshot);
+                        tick(&mut state);
+                        // Repaint even when the label's pixel width is unchanged.
+                        invalidate_all(&state);
+                    }
+                    Err(_) => crate::log_error("snapshot arrived while UI state was borrowed"),
+                }
             }
             0
         }
         WM_TIMER if wparam == TIMER_ID => {
-            if let Some(state) = state {
-                tick(state);
+            if let Some(cell) = app_cell_from(hwnd) {
+                match cell.try_borrow_mut() {
+                    Ok(mut state) => tick(&mut state),
+                    Err(_) => crate::log_error("timer fired while UI state was borrowed"),
+                }
             }
+            0
+        }
+        crate::report_window::WM_APP_REPORT => {
+            let payload: Box<crate::report_window::ReportPayload> =
+                Box::from_raw(wparam as *mut crate::report_window::ReportPayload);
+            crate::report_window::deliver(*payload);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -358,41 +586,49 @@ unsafe extern "system" fn widget_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let state = state_from(hwnd);
     match msg {
         WM_PAINT => {
-            if let Some(state) = state {
-                paint(state, hwnd);
+            if let Some(cell) = app_cell_from(hwnd) {
+                if let Ok(state) = cell.try_borrow() {
+                    paint(&state, hwnd);
+                    return 0;
+                }
             }
-            0
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_ERASEBKGND => 1, // WM_PAINT fills the whole client area
         WM_LBUTTONUP => {
-            if let Some(state) = state {
-                let _ = state.tx.send(WorkerCmd::Refresh);
-            }
-            0
-        }
-        WM_LBUTTONDBLCLK => {
-            if let Some(state) = state {
-                if let Some(url) = state.usage_url.clone() {
-                    open_url(&url);
+            if let Some(cell) = app_cell_from(hwnd) {
+                if let Ok(state) = cell.try_borrow() {
+                    let _ = state.tx.send(WorkerCmd::Refresh);
                 }
             }
             0
         }
-        WM_RBUTTONUP => {
-            if let Some(state) = state {
-                show_menu(state, hwnd);
+        WM_LBUTTONDBLCLK => {
+            let url = app_cell_from(hwnd)
+                .and_then(|cell| cell.try_borrow().ok())
+                .and_then(|state| state.usage_url.clone());
+            if let Some(url) = url {
+                open_url(&url);
             }
+            0
+        }
+        WM_RBUTTONUP | WM_CONTEXTMENU => {
+            show_menu(hwnd);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
-unsafe fn state_from(hwnd: HWND) -> Option<&'static mut UiState> {
-    (get_state_ptr(hwnd) as *mut UiState).as_mut()
+unsafe fn app_cell_from(hwnd: HWND) -> Option<&'static RefCell<AppState>> {
+    let ptr = get_state_ptr(hwnd) as *const RefCell<AppState>;
+    if ptr.is_null() {
+        None
+    } else {
+        Some(&*ptr)
+    }
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -417,42 +653,113 @@ unsafe fn set_state_ptr(hwnd: HWND, value: isize) {
 
 // TICK / LAYOUT ---------------------------------------------------------------
 
-/// Reconnect the widget to the (possibly recreated) taskbar, refresh the
-/// background color, and re-layout. Cheap enough to run every second.
-unsafe fn tick(state: &mut UiState) {
-    if IsWindow(state.taskbar) == 0 {
-        state.taskbar = FindWindowW(wide(TASKBAR_CLASS).as_ptr(), std::ptr::null());
+/// All visible taskbar windows: the primary `Shell_TrayWnd` plus every
+/// secondary monitor's `Shell_SecondaryTrayWnd`.
+unsafe fn taskbar_windows() -> Vec<HWND> {
+    let mut found = Vec::new();
+    let primary = FindWindowW(wide(TASKBAR_CLASS).as_ptr(), std::ptr::null());
+    if !primary.is_null() && taskbar_usable(primary) {
+        found.push(primary);
     }
-    if IsWindow(state.taskbar) == 0 {
-        return; // explorer not up yet; retry on the next tick
+    let secondary = wide(SECONDARY_TASKBAR_CLASS);
+    let mut after: HWND = std::ptr::null_mut();
+    loop {
+        let hwnd = FindWindowExW(
+            std::ptr::null_mut(),
+            after,
+            secondary.as_ptr(),
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            break;
+        }
+        after = hwnd;
+        if IsWindowVisible(hwnd) != 0 && taskbar_usable(hwnd) {
+            found.push(hwnd);
+        }
     }
-    if IsWindow(state.widget) == 0 {
-        state.widget = create_widget(state);
-        state.placed = None;
-    }
-    if IsWindow(state.widget) == 0 {
-        return;
-    }
-    if GetParent(state.widget) != state.taskbar {
-        state.placed = None;
-        SetParent(state.widget, state.taskbar);
-    }
-    resample_background(state);
-    layout(state);
-    // The taskbar's XAML content re-asserts its z-order and would clip us
-    // out of existence; reclaim the top slot every tick.
-    SetWindowPos(
-        state.widget,
-        std::ptr::null_mut(), // HWND_TOP
-        0,
-        0,
-        0,
-        0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-    );
+    found
 }
 
-unsafe fn create_widget(state: &UiState) -> HWND {
+unsafe fn taskbar_usable(taskbar: HWND) -> bool {
+    let mut rc: RECT = std::mem::zeroed();
+    GetWindowRect(taskbar, &mut rc) != 0 && rc.right > rc.left && rc.bottom > rc.top
+}
+
+/// Reconnect widgets to their (possibly recreated) taskbars, refresh the
+/// background color, lay them out, and drop widgets for vanished taskbars.
+/// Cheap enough to run every second.
+unsafe fn tick(state: &mut AppState) {
+    if state.taskbar_metric == TaskbarMetric::Cycle
+        && state.last_snapshot.is_some()
+        && state.cycle_last.elapsed() >= CYCLE_PERIOD
+    {
+        state.cycle_index = (state.cycle_index + 1) % TaskbarMetric::CYCLE.len();
+        state.cycle_last = Instant::now();
+        update_taskbar_labels(state);
+    }
+
+    let taskbars = taskbar_windows();
+
+    let mut index = 0;
+    while index < state.widgets.len() {
+        let widget = &state.widgets[index];
+        let keep = IsWindow(widget.taskbar) != 0
+            && taskbars.contains(&widget.taskbar)
+            && IsWindow(widget.hwnd) != 0;
+        if keep {
+            index += 1;
+        } else {
+            let mut gone = state.widgets.remove(index);
+            destroy_widget_resources(&mut gone);
+        }
+    }
+
+    let full_label = state.label.clone();
+    let tooltip = state.tooltip.clone();
+    let dot_color = colorref(state.spec.color());
+    let app_ptr = state.self_ptr;
+
+    for taskbar in taskbars {
+        if !state.widgets.iter().any(|widget| widget.taskbar == taskbar) {
+            match create_widget(app_ptr, dot_color, &tooltip) {
+                Some(mut widget) => {
+                    widget.taskbar = taskbar;
+                    state.widgets.push(widget);
+                }
+                None => continue,
+            }
+        }
+        let Some(index) = state
+            .widgets
+            .iter()
+            .position(|widget| widget.taskbar == taskbar)
+        else {
+            continue;
+        };
+        let widget = &mut state.widgets[index];
+        if widget.taskbar != taskbar || GetParent(widget.hwnd) != taskbar {
+            widget.placed = None;
+            SetParent(widget.hwnd, taskbar);
+        }
+        widget.taskbar = taskbar;
+        resample_background(widget);
+        layout(widget, &full_label);
+        // The taskbar's XAML content re-asserts its z-order and would clip us
+        // out of existence; reclaim the top slot every tick.
+        SetWindowPos(
+            widget.hwnd,
+            std::ptr::null_mut(), // HWND_TOP
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+unsafe fn create_widget(app_ptr: usize, dot_color: COLORREF, tooltip_text: &str) -> Option<Widget> {
     let class_name = wide(WIDGET_CLASS);
     // Follow TrafficMonitor's proven sequence: create the window top-level,
     // make it layered (DWM composites layered children above the taskbar's
@@ -472,12 +779,104 @@ unsafe fn create_widget(state: &UiState) -> HWND {
         GetModuleHandleW(std::ptr::null()),
         std::ptr::null(),
     );
-    if !hwnd.is_null() {
-        set_state_ptr(hwnd, state as *const UiState as isize);
-        set_layered(hwnd);
-        return hwnd;
+    if hwnd.is_null() {
+        crate::log_error("failed to create a widget window");
+        return None;
     }
-    hwnd
+    set_state_ptr(hwnd, app_ptr as isize);
+    set_layered(hwnd);
+
+    let mut tooltip_text = wide(tooltip_text);
+    let tooltip = create_tooltip(hwnd, &mut tooltip_text);
+    Some(Widget {
+        hwnd,
+        tooltip,
+        taskbar: std::ptr::null_mut(),
+        font: std::ptr::null_mut(),
+        font_height: 0,
+        metrics: Metrics::for_height(40),
+        bg_brush: std::ptr::null_mut(),
+        bg_color: None,
+        text_color: colorref((243.0, 243.0, 243.0)),
+        dot_brush: CreateSolidBrush(dot_color),
+        dot_color: Some(dot_color),
+        placed: None,
+        vertical: false,
+        tooltip_text,
+    })
+}
+
+unsafe fn create_tooltip(owner: HWND, text: &mut [u16]) -> HWND {
+    let class_name = wide(TOOLTIP_CLASS);
+    let tooltip = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        class_name.as_ptr(),
+        std::ptr::null(),
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        0,
+        0,
+        0,
+        0,
+        owner,
+        std::ptr::null_mut(),
+        GetModuleHandleW(std::ptr::null()),
+        std::ptr::null(),
+    );
+    if tooltip.is_null() {
+        crate::log_error("failed to create the tooltip window");
+        return tooltip;
+    }
+    SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, 360);
+    add_tool_info(tooltip, owner, text);
+    tooltip
+}
+
+unsafe fn add_tool_info(tooltip: HWND, hwnd: HWND, text: &mut [u16]) {
+    let mut info: TTTOOLINFOW = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
+    info.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    info.hwnd = hwnd;
+    info.uId = hwnd as usize;
+    info.lpszText = text.as_mut_ptr();
+    info.hinst = GetModuleHandleW(std::ptr::null());
+    SendMessageW(tooltip, TTM_ADDTOOLW, 0, &mut info as *mut _ as isize);
+}
+
+unsafe fn update_tooltip(tooltip: HWND, hwnd: HWND, text: &mut [u16]) {
+    if tooltip.is_null() {
+        return;
+    }
+    let mut info: TTTOOLINFOW = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
+    info.uFlags = TTF_IDISHWND;
+    info.hwnd = hwnd;
+    info.uId = hwnd as usize;
+    info.lpszText = text.as_mut_ptr();
+    info.hinst = GetModuleHandleW(std::ptr::null());
+    SendMessageW(tooltip, TTM_UPDATETIPTEXTW, 0, &mut info as *mut _ as isize);
+}
+
+unsafe fn update_tooltips(state: &mut AppState) {
+    let text = wide(&state.tooltip);
+    for widget in &mut state.widgets {
+        widget.tooltip_text = text.clone();
+        update_tooltip(widget.tooltip, widget.hwnd, &mut widget.tooltip_text);
+    }
+}
+
+unsafe fn update_dot_brushes(state: &mut AppState) {
+    let color = colorref(state.spec.color());
+    for widget in &mut state.widgets {
+        if widget.dot_color == Some(color) {
+            continue;
+        }
+        if !widget.dot_brush.is_null() {
+            DeleteObject(widget.dot_brush);
+        }
+        widget.dot_brush = CreateSolidBrush(color);
+        widget.dot_color = Some(color);
+        invalidate_hwnd(widget.hwnd);
+    }
 }
 
 /// Make the window layered (fully opaque). Must happen while the window is
@@ -502,34 +901,33 @@ unsafe fn set_layered(hwnd: HWND) {
     );
 }
 
-unsafe fn resample_background(state: &mut UiState) {
-    let Some(color) = sample_taskbar_color(state.taskbar) else {
+unsafe fn resample_background(widget: &mut Widget) {
+    let Some(color) = sample_taskbar_color(widget.taskbar) else {
         return;
     };
-    if state.bg_color == Some(color) {
+    if widget.bg_color == Some(color) {
         return;
     }
-    state.bg_color = Some(color);
-    if !state.bg_brush.is_null() {
-        DeleteObject(state.bg_brush);
+    widget.bg_color = Some(color);
+    if !widget.bg_brush.is_null() {
+        DeleteObject(widget.bg_brush);
     }
-    state.bg_brush = CreateSolidBrush(color);
+    widget.bg_brush = CreateSolidBrush(color);
     let r = (color & 0xFF) as f64;
     let g = ((color >> 8) & 0xFF) as f64;
     let b = ((color >> 16) & 0xFF) as f64;
     let luminance = 0.299 * r + 0.587 * g + 0.114 * b;
-    state.text_color = if luminance > 140.0 {
+    widget.text_color = if luminance > 140.0 {
         colorref((20.0, 20.0, 20.0))
     } else {
         colorref((243.0, 243.0, 243.0))
     };
-    invalidate(state);
+    invalidate_hwnd(widget.hwnd);
 }
 
-/// Sample the taskbar's background color: read a few pixels along its bottom
-/// padding (stays background even when the taskbar is full of icons) and take
-/// the most common one. The widget sits at the right side, so at most one or
-/// two samples see it.
+/// Sample the taskbar's background color from pixels in its padding (which
+/// stays background even when the taskbar is full of icons) and take the
+/// most common one. Vertical taskbars are sampled along their left edge.
 unsafe fn sample_taskbar_color(taskbar: HWND) -> Option<COLORREF> {
     let mut rc: RECT = std::mem::zeroed();
     if GetWindowRect(taskbar, &mut rc) == 0 {
@@ -540,12 +938,25 @@ unsafe fn sample_taskbar_color(taskbar: HWND) -> Option<COLORREF> {
         return None;
     }
     let width = rc.right - rc.left;
-    // The top few pixels are often a tinted border; the bottom padding below
-    // the icons is flat background.
-    let y = rc.bottom - 3;
+    let height = rc.bottom - rc.top;
+    let mut points = Vec::with_capacity(6);
+    if height > width {
+        let x = rc.left + width - 3;
+        for fraction in [0.05, 0.20, 0.35, 0.50, 0.65] {
+            let y = rc.top + (height as f64 * fraction) as i32;
+            points.push((x, y));
+        }
+    } else {
+        // The top few pixels are often a tinted border; the bottom padding
+        // below the icons is flat background.
+        let y = rc.bottom - 3;
+        for fraction in [0.10, 0.25, 0.40, 0.55, 0.70, 0.88] {
+            let x = rc.left + (width as f64 * fraction) as i32;
+            points.push((x, y));
+        }
+    }
     let mut counts: Vec<(COLORREF, u32)> = Vec::new();
-    for fraction in [0.10, 0.25, 0.40, 0.55, 0.70, 0.88] {
-        let x = rc.left + (width as f64 * fraction) as i32;
+    for (x, y) in points {
         let pixel = GetPixel(dc, x, y);
         if pixel == 0xFFFF_FFFF {
             continue; // CLR_INVALID
@@ -560,15 +971,15 @@ unsafe fn sample_taskbar_color(taskbar: HWND) -> Option<COLORREF> {
     counts.pop().map(|(color, _)| color)
 }
 
-unsafe fn ensure_font(state: &mut UiState, taskbar_height: i32) {
-    if !state.font.is_null() && state.font_height == taskbar_height {
+unsafe fn ensure_font(widget: &mut Widget, thickness: i32) {
+    if !widget.font.is_null() && widget.font_height == thickness {
         return;
     }
-    if !state.font.is_null() {
-        DeleteObject(state.font);
-        state.font = std::ptr::null_mut();
+    if !widget.font.is_null() {
+        DeleteObject(widget.font);
+        widget.font = std::ptr::null_mut();
     }
-    let px = ((taskbar_height as f64) * 0.30).round().max(8.0) as i32;
+    let px = Metrics::font_px(thickness);
     let mut logfont: LOGFONTW = std::mem::zeroed();
     logfont.lfHeight = -px;
     logfont.lfWeight = 400;
@@ -579,49 +990,60 @@ unsafe fn ensure_font(state: &mut UiState, taskbar_height: i32) {
         face[i] = unit;
     }
     logfont.lfFaceName = face;
-    state.font = CreateFontIndirectW(&logfont);
-    state.font_height = taskbar_height;
+    widget.font = CreateFontIndirectW(&logfont);
+    widget.font_height = thickness;
 }
 
-unsafe fn layout(state: &mut UiState) {
-    if IsWindow(state.widget) == 0 || IsWindow(state.taskbar) == 0 {
+unsafe fn layout(widget: &mut Widget, label: &str) {
+    if IsWindow(widget.hwnd) == 0 || IsWindow(widget.taskbar) == 0 {
         return;
     }
     let mut taskbar_rc: RECT = std::mem::zeroed();
-    if GetClientRect(state.taskbar, &mut taskbar_rc) == 0 {
+    if GetClientRect(widget.taskbar, &mut taskbar_rc) == 0 {
         return;
     }
+    let width = taskbar_rc.right - taskbar_rc.left;
     let height = taskbar_rc.bottom - taskbar_rc.top;
-    if height <= 0 {
+    if width <= 0 || height <= 0 {
         return;
     }
+    widget.vertical = height > width;
+    if widget.vertical {
+        layout_vertical(widget, &taskbar_rc);
+    } else {
+        layout_horizontal(widget, &taskbar_rc, label);
+    }
+}
+
+unsafe fn layout_horizontal(widget: &mut Widget, taskbar_rc: &RECT, label: &str) {
+    let height = taskbar_rc.bottom - taskbar_rc.top;
     // Inset vertically so the taskbar's edge stays visible and the widget
     // reads as embedded rather than overlapping the desktop.
     let inner_height = (height - EDGE_INSET * 2).max(1);
-    ensure_font(state, inner_height);
-    state.metrics = Metrics::for_height(inner_height);
+    ensure_font(widget, inner_height);
+    widget.metrics = Metrics::for_height(inner_height);
 
-    let label = wide(&state.label);
+    let label_wide = wide(label);
     let mut text_width = 0;
-    let dc = GetDC(state.widget);
+    let dc = GetDC(widget.hwnd);
     if !dc.is_null() {
-        let old = SelectObject(dc, state.font);
+        let old = SelectObject(dc, widget.font);
         let mut size: SIZE = std::mem::zeroed();
-        let len = label.len() as i32 - 1;
-        if len > 0 && GetTextExtentPoint32W(dc, label.as_ptr(), len, &mut size) != 0 {
+        let len = label_wide.len() as i32 - 1;
+        if len > 0 && GetTextExtentPoint32W(dc, label_wide.as_ptr(), len, &mut size) != 0 {
             text_width = size.cx;
         }
         SelectObject(dc, old);
-        ReleaseDC(state.widget, dc);
+        ReleaseDC(widget.hwnd, dc);
     }
 
-    let m = state.metrics;
+    let m = widget.metrics;
     let width = m.pad * 2 + m.dot_r * 2 + m.gap + text_width;
 
     // Place just left of the tray notification area (clock + chevron).
     let mut right_limit = taskbar_rc.right;
     let tray = FindWindowExW(
-        state.taskbar,
+        widget.taskbar,
         std::ptr::null_mut(),
         wide(TRAY_NOTIFY_CLASS).as_ptr(),
         std::ptr::null(),
@@ -629,8 +1051,11 @@ unsafe fn layout(state: &mut UiState) {
     if !tray.is_null() {
         let mut tray_rc: RECT = std::mem::zeroed();
         if GetWindowRect(tray, &mut tray_rc) != 0 {
-            let mut top_left = POINT { x: tray_rc.left, y: tray_rc.top };
-            ScreenToClient(state.taskbar, &mut top_left);
+            let mut top_left = POINT {
+                x: tray_rc.left,
+                y: tray_rc.top,
+            };
+            ScreenToClient(widget.taskbar, &mut top_left);
             right_limit = top_left.x;
         }
     }
@@ -638,10 +1063,16 @@ unsafe fn layout(state: &mut UiState) {
 
     // Other widget apps dock into the same strip left of the tray; walk left
     // past them instead of painting on top of them.
-    let occupied = child_rects(state.taskbar, state.widget);
+    let occupied = child_rects(widget.taskbar, widget.hwnd);
     let band = (EDGE_INSET, EDGE_INSET + inner_height);
     for _ in 0..8 {
-        match blocking_left(&occupied, right_limit - width, right_limit, band, taskbar_rc.right) {
+        match blocking_left(
+            &occupied,
+            right_limit - width,
+            right_limit,
+            band,
+            taskbar_rc.right,
+        ) {
             Some(other_left) => right_limit = other_left - m.pad,
             None => break,
         }
@@ -649,30 +1080,93 @@ unsafe fn layout(state: &mut UiState) {
 
     let x = (right_limit - width).max(0);
     let rect = [x, EDGE_INSET, width, inner_height];
-    if state.placed != Some(rect) {
-        state.placed = Some(rect);
-        SetWindowPos(
-            state.widget,
-            // HWND_TOP: the taskbar's XAML content is a sibling that covers
-            // the whole taskbar; if it sits above us, our update region is
-            // clipped to nothing and Windows never paints us.
-            std::ptr::null_mut(),
-            rect[0],
-            rect[1],
-            rect[2],
-            rect[3],
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-        // A child shown/resized this way is not always handed a WM_PAINT;
-        // force one synchronously.
-        invalidate(state);
-        windows_sys::Win32::Graphics::Gdi::UpdateWindow(state.widget);
+    place_widget(widget, rect);
+}
+
+/// Vertical taskbars are only ~48 px wide: dock the compact label just above
+/// the tray area and let the tooltip carry the full details.
+unsafe fn layout_vertical(widget: &mut Widget, taskbar_rc: &RECT) {
+    let inner_width = (taskbar_rc.right - taskbar_rc.left - EDGE_INSET * 2).max(1);
+    ensure_font(widget, inner_width);
+    widget.metrics = Metrics::for_height(inner_width);
+    let m = widget.metrics;
+    let height =
+        (m.pad * 2 + (m.dot_r * 2).max(Metrics::font_px(inner_width))).min(taskbar_rc.bottom);
+
+    let mut bottom_limit = taskbar_rc.bottom;
+    let tray = FindWindowExW(
+        widget.taskbar,
+        std::ptr::null_mut(),
+        wide(TRAY_NOTIFY_CLASS).as_ptr(),
+        std::ptr::null(),
+    );
+    if !tray.is_null() {
+        let mut tray_rc: RECT = std::mem::zeroed();
+        if GetWindowRect(tray, &mut tray_rc) != 0 {
+            let mut top_left = POINT {
+                x: tray_rc.left,
+                y: tray_rc.top,
+            };
+            ScreenToClient(widget.taskbar, &mut top_left);
+            bottom_limit = top_left.y;
+        }
+    }
+    bottom_limit -= m.pad;
+
+    let left_limit = EDGE_INSET;
+    let right_limit = EDGE_INSET + inner_width;
+    let occupied = child_rects(widget.taskbar, widget.hwnd);
+    for _ in 0..8 {
+        match blocking_top(
+            &occupied,
+            left_limit,
+            right_limit,
+            bottom_limit - height,
+            bottom_limit,
+            taskbar_rc.bottom,
+        ) {
+            Some(other_top) => bottom_limit = other_top - m.pad,
+            None => break,
+        }
+    }
+
+    let y = (bottom_limit - height).max(0);
+    let rect = [EDGE_INSET, y, inner_width, height];
+    place_widget(widget, rect);
+}
+
+unsafe fn place_widget(widget: &mut Widget, rect: [i32; 4]) {
+    if widget.placed == Some(rect) {
+        return;
+    }
+    widget.placed = Some(rect);
+    SetWindowPos(
+        widget.hwnd,
+        // HWND_TOP: the taskbar's XAML content is a sibling that covers
+        // the whole taskbar; if it sits above us, our update region is
+        // clipped to nothing and Windows never paints us.
+        std::ptr::null_mut(),
+        rect[0],
+        rect[1],
+        rect[2],
+        rect[3],
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+    // A child shown/resized this way is not always handed a WM_PAINT;
+    // force one synchronously.
+    invalidate_hwnd(widget.hwnd);
+    windows_sys::Win32::Graphics::Gdi::UpdateWindow(widget.hwnd);
+}
+
+unsafe fn invalidate_all(state: &AppState) {
+    for widget in &state.widgets {
+        invalidate_hwnd(widget.hwnd);
     }
 }
 
-unsafe fn invalidate(state: &UiState) {
-    if IsWindow(state.widget) != 0 {
-        InvalidateRect(state.widget, std::ptr::null(), 0);
+unsafe fn invalidate_hwnd(hwnd: HWND) {
+    if IsWindow(hwnd) != 0 {
+        InvalidateRect(hwnd, std::ptr::null(), 0);
     }
 }
 
@@ -693,8 +1187,14 @@ unsafe fn child_rects(taskbar: HWND, skip: HWND) -> Vec<(i32, i32, i32, i32)> {
         if GetWindowRect(sibling, &mut rc) == 0 {
             continue;
         }
-        let mut top_left = POINT { x: rc.left, y: rc.top };
-        let mut bottom_right = POINT { x: rc.right, y: rc.bottom };
+        let mut top_left = POINT {
+            x: rc.left,
+            y: rc.top,
+        };
+        let mut bottom_right = POINT {
+            x: rc.right,
+            y: rc.bottom,
+        };
         ScreenToClient(taskbar, &mut top_left);
         ScreenToClient(taskbar, &mut bottom_right);
         rects.push((top_left.x, top_left.y, bottom_right.x, bottom_right.y));
@@ -730,44 +1230,112 @@ fn blocking_left(
     best
 }
 
+/// Top edge of the highest window from `occupied` that blocks the strip
+/// `[left_limit, right_limit]` × `[top_limit, bottom_limit]` of a vertical
+/// taskbar, or `None` when the strip is clear.
+fn blocking_top(
+    occupied: &[(i32, i32, i32, i32)],
+    left_limit: i32,
+    right_limit: i32,
+    top_limit: i32,
+    bottom_limit: i32,
+    taskbar_height: i32,
+) -> Option<i32> {
+    let mut best: Option<i32> = None;
+    for &(left, top, right, bottom) in occupied {
+        if bottom - top >= taskbar_height / 2 {
+            continue; // system container, not a docked widget
+        }
+        if right <= left_limit || left >= right_limit {
+            continue; // no horizontal overlap with our strip
+        }
+        if top >= bottom_limit || bottom <= top_limit {
+            continue; // no vertical overlap with our strip
+        }
+        best = Some(best.map_or(top, |edge| edge.min(top)));
+    }
+    best
+}
+
+unsafe fn destroy_widget_resources(widget: &mut Widget) {
+    if !widget.tooltip.is_null() && IsWindow(widget.tooltip) != 0 {
+        DestroyWindow(widget.tooltip);
+    }
+    if !widget.hwnd.is_null() && IsWindow(widget.hwnd) != 0 {
+        DestroyWindow(widget.hwnd);
+    }
+    if !widget.font.is_null() {
+        DeleteObject(widget.font);
+        widget.font = std::ptr::null_mut();
+    }
+    if !widget.bg_brush.is_null() {
+        DeleteObject(widget.bg_brush);
+        widget.bg_brush = std::ptr::null_mut();
+    }
+    if !widget.dot_brush.is_null() {
+        DeleteObject(widget.dot_brush);
+        widget.dot_brush = std::ptr::null_mut();
+    }
+}
+
+unsafe fn cleanup_all_widgets(state: &mut AppState) {
+    while let Some(mut widget) = state.widgets.pop() {
+        destroy_widget_resources(&mut widget);
+    }
+}
+
 // PAINT -----------------------------------------------------------------------
 
-unsafe fn paint(state: &UiState, hwnd: HWND) {
+unsafe fn paint(state: &AppState, hwnd: HWND) {
+    let Some(widget) = state.widgets.iter().find(|widget| widget.hwnd == hwnd) else {
+        return;
+    };
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let hdc = BeginPaint(hwnd, &mut ps);
     if hdc.is_null() {
         return;
     }
+    // Always lay out against the full client rect; ps.rcPaint is only the
+    // clip region and may cover just a sliver of the widget.
+    let mut client: RECT = std::mem::zeroed();
+    if GetClientRect(hwnd, &mut client) == 0 {
+        EndPaint(hwnd, &ps);
+        return;
+    }
     // The whole client area is background; WM_ERASEBKGND is a no-op.
-    if !state.bg_brush.is_null() {
-        FillRect(hdc, &ps.rcPaint, state.bg_brush);
+    if !widget.bg_brush.is_null() {
+        FillRect(hdc, &client, widget.bg_brush);
     }
 
-    if !state.font.is_null() {
-        let rc = ps.rcPaint;
-        let m = state.metrics;
+    if !widget.font.is_null() {
+        let m = widget.metrics;
+        let cy = (client.top + client.bottom) / 2;
+        let cx = client.left + m.pad + m.dot_r;
 
-        // Status dot.
-        let cy = (rc.top + rc.bottom) / 2;
-        let cx = rc.left + m.pad + m.dot_r;
-        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-        let dot = CreateSolidBrush(colorref(state.spec.color()));
-        let old_brush = SelectObject(hdc, dot);
-        Ellipse(hdc, cx - m.dot_r, cy - m.dot_r, cx + m.dot_r, cy + m.dot_r);
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        DeleteObject(dot);
+        // Status dot (brush is cached and refreshed on snapshot updates).
+        if !widget.dot_brush.is_null() {
+            let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+            let old_brush = SelectObject(hdc, widget.dot_brush);
+            Ellipse(hdc, cx - m.dot_r, cy - m.dot_r, cx + m.dot_r, cy + m.dot_r);
+            SelectObject(hdc, old_brush);
+            SelectObject(hdc, old_pen);
+        }
 
         // Label.
-        let old_font = SelectObject(hdc, state.font);
+        let old_font = SelectObject(hdc, widget.font);
         SetBkMode(hdc, TRANSPARENT as i32);
-        SetTextColor(hdc, state.text_color);
-        let label = wide(&state.label);
+        SetTextColor(hdc, widget.text_color);
+        let shown = if widget.vertical {
+            &state.short_label
+        } else {
+            &state.label
+        };
+        let label = wide(shown);
         let mut text_rc = RECT {
             left: cx + m.dot_r + m.gap,
-            top: rc.top,
-            right: rc.right - m.pad,
-            bottom: rc.bottom,
+            top: client.top,
+            right: client.right - m.pad,
+            bottom: client.bottom,
         };
         DrawTextW(
             hdc,
@@ -783,13 +1351,30 @@ unsafe fn paint(state: &UiState, hwnd: HWND) {
 
 // CONTEXT MENU ----------------------------------------------------------------
 
-unsafe fn show_menu(state: &mut UiState, hwnd: HWND) {
+unsafe fn show_menu(hwnd: HWND) {
+    let Some(cell) = app_cell_from(hwnd) else {
+        return;
+    };
+    // Copy what the menu needs, then release the borrow before the modal
+    // TrackPopupMenu loop so an incoming snapshot is never blocked.
+    let (info, usage_url, refresh_seconds, taskbar_metric, start_with_windows) = {
+        let Ok(state) = cell.try_borrow() else {
+            return;
+        };
+        (
+            state.info.clone(),
+            state.usage_url.clone(),
+            state.refresh_seconds,
+            state.taskbar_metric,
+            state.start_with_windows,
+        )
+    };
+
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return;
     }
-    let (renew_line, line1, line2, line3) = &state.info;
-    for line in [renew_line, line1, line2, line3] {
+    for line in [&info.0, &info.1, &info.2, &info.3] {
         if line.is_empty() || line == "—" {
             continue;
         }
@@ -797,25 +1382,41 @@ unsafe fn show_menu(state: &mut UiState, hwnd: HWND) {
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, text.as_ptr());
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-    let open_flags = if state.usage_url.is_some() {
+    let open_flags = if usage_url.is_some() {
         MF_STRING | MF_ENABLED
     } else {
         MF_STRING | MF_GRAYED
     };
     AppendMenuW(menu, open_flags, ID_OPEN, wide("Open usage page…").as_ptr());
-    AppendMenuW(menu, MF_STRING | MF_ENABLED, ID_REFRESH, wide("Refresh now").as_ptr());
+    AppendMenuW(
+        menu,
+        MF_STRING | MF_ENABLED,
+        ID_STATS,
+        wide("Token/s & usage…").as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING | MF_ENABLED,
+        ID_REFRESH,
+        wide("Refresh now").as_ptr(),
+    );
 
     // Refresh interval submenu, with the current value checked.
     let interval_menu = CreatePopupMenu();
     if !interval_menu.is_null() {
-        for (index, &minutes) in settings::REFRESH_MINUTES.iter().enumerate() {
-            let flags = if minutes == state.refresh_minutes {
+        for (index, &seconds) in settings::REFRESH_SECONDS.iter().enumerate() {
+            let flags = if seconds == refresh_seconds {
                 MF_STRING | MF_CHECKED
             } else {
                 MF_STRING
             };
-            let text = wide(&format!("{minutes} min"));
-            AppendMenuW(interval_menu, flags, ID_INTERVAL_BASE + index, text.as_ptr());
+            let text = wide(&settings::format_interval(seconds));
+            AppendMenuW(
+                interval_menu,
+                flags,
+                ID_INTERVAL_BASE + index,
+                text.as_ptr(),
+            );
         }
         AppendMenuW(
             menu,
@@ -825,7 +1426,27 @@ unsafe fn show_menu(state: &mut UiState, hwnd: HWND) {
         );
     }
 
-    let startup_flags = if state.start_with_windows {
+    // Taskbar display submenu, with the current metric checked.
+    let metric_menu = CreatePopupMenu();
+    if !metric_menu.is_null() {
+        for (index, metric) in TaskbarMetric::ALL.iter().enumerate() {
+            let flags = if *metric == taskbar_metric {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let text = wide(metric.menu_label());
+            AppendMenuW(metric_menu, flags, ID_METRIC_BASE + index, text.as_ptr());
+        }
+        AppendMenuW(
+            menu,
+            MF_POPUP,
+            metric_menu as usize,
+            wide("Taskbar display").as_ptr(),
+        );
+    }
+
+    let startup_flags = if start_with_windows {
         MF_STRING | MF_CHECKED
     } else {
         MF_STRING
@@ -862,52 +1483,94 @@ unsafe fn show_menu(state: &mut UiState, hwnd: HWND) {
 
     match command as usize {
         ID_OPEN => {
-            if let Some(url) = &state.usage_url {
-                open_url(url);
+            let url = cell
+                .try_borrow()
+                .ok()
+                .and_then(|state| state.usage_url.clone());
+            if let Some(url) = url {
+                open_url(&url);
+            }
+        }
+        ID_STATS => {
+            if let Ok(state) = cell.try_borrow() {
+                crate::report_window::open(state.msg_wnd, &state.location_dir);
             }
         }
         ID_REFRESH => {
-            let _ = state.tx.send(WorkerCmd::Refresh);
+            if let Ok(state) = cell.try_borrow() {
+                let _ = state.tx.send(WorkerCmd::Refresh);
+            }
         }
         ID_START => {
-            let _ = state.tx.send(WorkerCmd::StartService);
+            if let Ok(state) = cell.try_borrow() {
+                let _ = state.tx.send(WorkerCmd::StartService);
+            }
         }
         ID_START_WITH_WINDOWS => {
-            let enable = !state.start_with_windows;
+            let enable = !start_with_windows;
             if settings::set_start_with_windows(enable) {
-                state.start_with_windows = enable;
-                persist_settings(state);
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.start_with_windows = enable;
+                    persist_settings(&state);
+                }
             } else {
                 let action = if enable { "enable" } else { "disable" };
-                crate::show_report_box(
-                    &format!("Could not {action} starting with Windows.\n\nThe registry could not be updated."),
-                );
+                crate::show_report_box(&format!(
+                    "Could not {action} starting with Windows.\n\nThe registry could not be updated."
+                ));
             }
         }
         ID_QUIT => PostQuitMessage(0),
-        other if other >= ID_INTERVAL_BASE
-            && other < ID_INTERVAL_BASE + settings::REFRESH_MINUTES.len() =>
+        other
+            if other >= ID_INTERVAL_BASE
+                && other < ID_INTERVAL_BASE + settings::REFRESH_SECONDS.len() =>
         {
-            let minutes = settings::REFRESH_MINUTES[other - ID_INTERVAL_BASE];
-            state.refresh_minutes = minutes;
-            let _ = state
-                .tx
-                .send(WorkerCmd::SetInterval(Duration::from_secs(minutes * 60)));
-            persist_settings(state);
+            let seconds = settings::REFRESH_SECONDS[other - ID_INTERVAL_BASE];
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.refresh_seconds = seconds;
+                let _ = state
+                    .tx
+                    .send(WorkerCmd::SetInterval(Duration::from_secs(seconds)));
+                persist_settings(&state);
+            }
+        }
+        other if other >= ID_METRIC_BASE && other < ID_METRIC_BASE + TaskbarMetric::ALL.len() => {
+            let metric = TaskbarMetric::ALL[other - ID_METRIC_BASE];
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                let state = &mut *state;
+                state.taskbar_metric = metric;
+                if metric == TaskbarMetric::Cycle {
+                    state.cycle_index = 0;
+                    state.cycle_last = Instant::now();
+                }
+                update_taskbar_labels(state);
+                persist_settings(state);
+                tick(state);
+            }
         }
         _ => {}
     }
 }
 
-fn persist_settings(state: &UiState) {
+fn persist_settings(state: &AppState) {
     Settings {
-        refresh_minutes: state.refresh_minutes,
+        refresh_seconds: state.refresh_seconds,
         start_with_windows: state.start_with_windows,
+        taskbar_metric: state.taskbar_metric,
     }
     .save();
 }
 
+fn is_safe_http_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
 fn open_url(url: &str) {
+    if !is_safe_http_url(url) {
+        crate::log_error(&format!("refusing to open non-http URL: {url}"));
+        return;
+    }
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("explorer").arg(url).spawn();
@@ -934,7 +1597,11 @@ mod tests {
     use super::*;
 
     fn meter(percent: f64) -> oc::Meter {
-        oc::Meter { percent, limited: false, resets_at: None }
+        oc::Meter {
+            percent,
+            limited: false,
+            resets_at: None,
+        }
     }
 
     fn snapshot(go: Option<oc::Go>) -> oc::Snapshot {
@@ -944,9 +1611,33 @@ mod tests {
             budgets: Vec::new(),
             usage_url: None,
             today: None,
+            speed: None,
+            active: false,
             error: None,
             warning: None,
         }
+    }
+
+    fn full_snapshot() -> oc::Snapshot {
+        let mut snap = snapshot(Some(oc::Go {
+            rolling: Some(meter(16.965)),
+            weekly: Some(meter(9.064)),
+            monthly: Some(meter(4.532)),
+        }));
+        snap.speed = Some(42.26);
+        snap.today = Some(oc::Stats {
+            sessions: 2,
+            prompts: 3,
+            steps: 4,
+            tokens: oc::Tokens {
+                output: 1_540_000,
+                ..Default::default()
+            },
+            cost: 0.126,
+            models: Vec::new(),
+            ..Default::default()
+        });
+        snap
     }
 
     #[test]
@@ -956,7 +1647,14 @@ mod tests {
             weekly: Some(meter(9.064)),
             monthly: Some(meter(4.532)),
         }));
-        assert_eq!(widget_label(&snapshot), "5h 17% · wk 9% · mo 5%");
+        assert_eq!(
+            widget_label(&snapshot, TaskbarMetric::LimitsAndSpeed),
+            "5h 17% · wk 9% · mo 5%"
+        );
+        assert_eq!(
+            widget_label(&snapshot, TaskbarMetric::Limits),
+            "5h 17% · wk 9% · mo 5%"
+        );
     }
 
     #[test]
@@ -966,12 +1664,107 @@ mod tests {
             weekly: Some(meter(9.064)),
             monthly: Some(meter(4.532)),
         }));
-        assert_eq!(widget_label(&snapshot), "wk 9% · mo 5%");
+        assert_eq!(
+            widget_label(&snapshot, TaskbarMetric::LimitsAndSpeed),
+            "wk 9% · mo 5%"
+        );
     }
 
     #[test]
     fn label_without_meters() {
-        assert_eq!(widget_label(&snapshot(None)), "No limits");
+        let snap = snapshot(None);
+        assert_eq!(
+            widget_label(&snap, TaskbarMetric::LimitsAndSpeed),
+            "No limits"
+        );
+        let mut snap = snapshot(None);
+        snap.speed = Some(103.4);
+        assert_eq!(
+            widget_label(&snap, TaskbarMetric::LimitsAndSpeed),
+            "No limits · 103 tok/s"
+        );
+    }
+
+    #[test]
+    fn label_appends_token_speed() {
+        let snap = full_snapshot();
+        assert_eq!(
+            widget_label(&snap, TaskbarMetric::LimitsAndSpeed),
+            "5h 17% · wk 9% · mo 5% · 42.3 tok/s"
+        );
+    }
+
+    #[test]
+    fn configurable_metrics_show_speed_tokens_and_cost() {
+        let snap = full_snapshot();
+        assert_eq!(widget_label(&snap, TaskbarMetric::Speed), "42.3 tok/s");
+        assert_eq!(
+            widget_label(&snap, TaskbarMetric::Tokens),
+            "Today 1.5M tokens"
+        );
+        assert_eq!(widget_label(&snap, TaskbarMetric::Cost), "Today $0.13");
+
+        let mut empty = snapshot(None);
+        empty.speed = Some(103.4);
+        assert_eq!(widget_label(&empty, TaskbarMetric::Speed), "103 tok/s");
+        assert_eq!(
+            widget_label(&empty, TaskbarMetric::Tokens),
+            "Today — tokens"
+        );
+        let offline = oc::Snapshot {
+            error: Some("down".into()),
+            ..empty
+        };
+        assert_eq!(
+            widget_label(&offline, TaskbarMetric::Speed),
+            "OpenCode offline"
+        );
+        assert_eq!(short_label(&offline, TaskbarMetric::Speed), "off");
+    }
+
+    #[test]
+    fn compact_label_shows_metric_compact_value() {
+        let snap = full_snapshot();
+        assert_eq!(short_label(&snap, TaskbarMetric::LimitsAndSpeed), "17");
+        assert_eq!(short_label(&snap, TaskbarMetric::Speed), "42");
+        assert_eq!(short_label(&snap, TaskbarMetric::Tokens), "1.5M");
+        assert_eq!(short_label(&snap, TaskbarMetric::Cost), "$0.13");
+        let snap = snapshot(Some(oc::Go {
+            rolling: Some(meter(12.0)),
+            weekly: Some(meter(88.0)),
+            monthly: None,
+        }));
+        assert_eq!(short_label(&snap, TaskbarMetric::LimitsAndSpeed), "88");
+        let offline = oc::Snapshot {
+            error: Some("down".into()),
+            ..snap
+        };
+        assert_eq!(short_label(&offline, TaskbarMetric::Limits), "off");
+        let no_limits = snapshot(None);
+        assert_eq!(short_label(&no_limits, TaskbarMetric::Limits), "–");
+        assert_eq!(short_label(&no_limits, TaskbarMetric::Speed), "–");
+    }
+
+    #[test]
+    fn tooltip_lists_info_lines_and_hints() {
+        let info = (
+            "Renews Jan 1, 2027".into(),
+            "5h 12%".into(),
+            "—".into(),
+            "Today: $0.00 · 0 tokens · 0 sessions".into(),
+        );
+        let text = tooltip_text(&info);
+        assert!(text.contains("Renews Jan 1, 2027\n5h 12%\nToday:"));
+        assert!(text.contains("Double-click: usage page"));
+    }
+
+    #[test]
+    fn url_scheme_validation() {
+        assert!(is_safe_http_url("https://opencode.ai/console"));
+        assert!(is_safe_http_url("  HTTP://localhost:4096/usage "));
+        assert!(!is_safe_http_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_safe_http_url("javascript:alert(1)"));
+        assert!(!is_safe_http_url("explorer.exe"));
     }
 
     const BAND: (i32, i32) = (4, 40);
@@ -979,29 +1772,20 @@ mod tests {
     #[test]
     fn clear_strip_blocks_nothing() {
         let occupied = [(1600, 4, 1700, 40), (1200, 4, 1300, 40)];
-        assert_eq!(
-            blocking_left(&occupied, 1400, 1600, BAND, 1800),
-            None
-        );
+        assert_eq!(blocking_left(&occupied, 1400, 1600, BAND, 1800), None);
     }
 
     #[test]
     fn docked_widget_blocks_the_strip() {
         // TrafficMonitor-style neighbor docked right of our strip.
         let occupied = [(1450, 4, 1590, 40)];
-        assert_eq!(
-            blocking_left(&occupied, 1400, 1600, BAND, 1800),
-            Some(1450)
-        );
+        assert_eq!(blocking_left(&occupied, 1400, 1600, BAND, 1800), Some(1450));
     }
 
     #[test]
     fn leftmost_blocker_wins() {
         let occupied = [(1300, 4, 1400, 40), (1450, 4, 1590, 40)];
-        assert_eq!(
-            blocking_left(&occupied, 1200, 1600, BAND, 1800),
-            Some(1300)
-        );
+        assert_eq!(blocking_left(&occupied, 1200, 1600, BAND, 1800), Some(1300));
     }
 
     #[test]
@@ -1009,20 +1793,14 @@ mod tests {
         // Full-width XAML host and a Win10-sized rebar: too wide to be
         // docked widgets, must not push us away.
         let occupied = [(0, 0, 1800, 40), (0, 0, 1000, 40)];
-        assert_eq!(
-            blocking_left(&occupied, 1400, 1600, BAND, 1800),
-            None
-        );
+        assert_eq!(blocking_left(&occupied, 1400, 1600, BAND, 1800), None);
     }
 
     #[test]
     fn vertically_disjoint_windows_are_ignored() {
         // Above/below the widget's band (e.g. a hidden helper window).
         let occupied = [(1500, 60, 1600, 100), (1500, -50, 1600, -10)];
-        assert_eq!(
-            blocking_left(&occupied, 1400, 1600, BAND, 1800),
-            None
-        );
+        assert_eq!(blocking_left(&occupied, 1400, 1600, BAND, 1800), None);
     }
 
     #[test]
@@ -1030,9 +1808,23 @@ mod tests {
         // A window ending exactly at our left edge is the normal,
         // no-overlap arrangement — not a blocker.
         let occupied = [(1300, 4, 1400, 40)];
-        assert_eq!(
-            blocking_left(&occupied, 1400, 1600, BAND, 1800),
-            None
-        );
+        assert_eq!(blocking_left(&occupied, 1400, 1600, BAND, 1800), None);
+    }
+
+    #[test]
+    fn vertical_strip_walks_above_blockers() {
+        // Widget strip is x 1..47; a compact neighboring widget sits above.
+        let occupied = [(0, 700, 48, 760), (0, 0, 48, 700)];
+        // The full-height container must be ignored (height >= half taskbar).
+        let occupied = [occupied[0]];
+        assert_eq!(blocking_top(&occupied, 1, 47, 680, 720, 1080), Some(700));
+        assert_eq!(blocking_top(&occupied, 1, 47, 600, 640, 1080), None);
+    }
+
+    #[test]
+    fn vertical_strip_ignores_system_containers_and_touching_windows() {
+        let occupied = [(0, 0, 48, 1000), (1, 600, 47, 640)];
+        // Tall XAML host ignored; the window touching our top edge ignored.
+        assert_eq!(blocking_top(&occupied, 1, 47, 640, 680, 1080), None);
     }
 }

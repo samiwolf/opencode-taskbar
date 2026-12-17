@@ -56,11 +56,21 @@ mod tests {
     #[test]
     fn fixed_kinds() {
         assert_eq!(
-            Spec { kind: Kind::NoLimits, pct: 0.0, limited: false }.color(),
+            Spec {
+                kind: Kind::NoLimits,
+                pct: 0.0,
+                limited: false
+            }
+            .color(),
             (99.0, 102.0, 241.0)
         );
         assert_eq!(
-            Spec { kind: Kind::Offline, pct: 0.0, limited: false }.color(),
+            Spec {
+                kind: Kind::Offline,
+                pct: 0.0,
+                limited: false
+            }
+            .color(),
             (130.0, 137.0, 145.0)
         );
     }
